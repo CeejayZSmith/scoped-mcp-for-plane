@@ -18,6 +18,12 @@ work item's module, so the failure was invisible from the client.
   one module (NOTES.md F10).
 - **The write is verified**: membership is read back and a module that did not
   take raises `ModuleNotApplied` → a tool error, not a success.
+- **Membership read-back accepts both row shapes** (`app/plane/client.py`): the
+  relation list returns either relation rows (`issue` key) or work-item rows
+  (own `id`); reading only `issue` made a working write look broken.
+- **Create is atomic** (`app/services/writes.py`): the module id is checked
+  before the issue is created (`ModuleNotFound`), and a relation write that fails
+  afterwards rolls the new item back instead of leaving an orphan.
 - **`module_id` is gone from the issue body** (`app/plane/schemas.py`): it is not
   a field there, so it can no longer be sent and silently dropped.
 - **Modules are exposed on read** (`app/plane/schemas.py`,
@@ -38,8 +44,11 @@ work item's module, so the failure was invisible from the client.
 ### Tests
 
 - Module assignment writes the relation, moves between modules, is an error
-  when Plane ignores it, and needs `work_item:update:module` (all before Plane
-  is called). Reads expose module id+name and assignees. 169 offline tests.
+  when Plane ignores it, needs `work_item:update:module` (all before Plane is
+  called), refuses an unknown module before creating, and rolls back a create
+  whose relation write fails. Membership ids are read from relation rows,
+  work-item rows and expanded objects. Reads expose module id+name and
+  assignees. 174 offline tests.
 
 ## 2026-12-10 — per-token permissions replace consumer profiles
 

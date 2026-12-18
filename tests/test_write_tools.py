@@ -86,12 +86,10 @@ class Upstream:
         parts = path.rstrip("/").split("/")
         module_id = parts[parts.index("modules") + 1]
         if request.method == "GET":
-            rows = [
-                {"id": f"rel-{m}", "issue": item}
-                for item, mods in self.membership.items()
-                for m in mods
-                if m == module_id
-            ]
+            # Plane's list endpoint returns the *work items* themselves, not
+            # relation rows: {"id": <issue id>, "name": ...}. Modelling that here
+            # is what catches an extractor that only reads an `issue` key.
+            rows = [{"id": item, "name": f"item {item}"} for item, mods in self.membership.items() if module_id in mods]
             return httpx2.Response(200, json={"results": rows, "next_page_results": False})
         if request.method == "POST":
             issues = json.loads(request.content)["issues"]
@@ -512,3 +510,55 @@ async def test_module_assignment_needs_its_own_permission(server: GuardedServer,
     assert result.is_error
     assert "work_item:update:module" in (result.content[0].text or "")  # type: ignore[union-attr]
     assert wrote(upstream) == []
+
+
+async def test_create_into_an_unknown_module_is_refused_before_creating(
+    server: GuardedServer, upstream: Upstream
+) -> None:
+    """A bad module id must fail before the item exists, leaving no orphan."""
+    unknown = "99999999-9999-9999-9999-999999999999"
+    result = await call(
+        server, "maintainer", "create_work_item", {"project_id": PROJECT, "name": "x", "module_id": unknown}
+    )
+    assert result.is_error
+    assert unknown in (result.content[0].text or "")
+    # Nothing was created: no POST to the issues collection.
+    assert not any(r.method == "POST" and r.url.path.endswith("/issues/") for r in upstream.requests)
+
+
+async def test_a_create_that_cannot_attach_its_module_is_rolled_back(
+    server: GuardedServer, upstream: Upstream, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If the relation write fails after create, the new item is deleted, not orphaned."""
+    from app.plane.client import PlaneClient
+
+    created: list[str] = []
+    deleted: list[str] = []
+    original = upstream.handle
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "POST" and request.url.path.endswith("/issues/"):
+            created.append(ISSUE)
+            return httpx2.Response(201, json={"id": ISSUE, "name": "x"})
+        if "/module-issues/" in request.url.path and request.method == "POST":
+            return httpx2.Response(500, json={"detail": "relation write failed"})
+        if request.method == "DELETE" and request.url.path.endswith(f"/issues/{ISSUE}/"):
+            deleted.append(ISSUE)
+            return httpx2.Response(204)
+        if request.method == "GET" and request.url.path.endswith(f"/issues/{ISSUE}/"):
+            if ISSUE in deleted:
+                return httpx2.Response(404, json={"detail": "gone"})
+            return httpx2.Response(200, json={"id": ISSUE, "name": "x"})
+        return await original(request)
+
+    def factory(settings: Settings, *, api_key: str, transport: Any = None) -> Any:
+        return PlaneClient(settings, api_key=api_key, transport=httpx2.MockTransport(handler))
+
+    monkeypatch.setattr("app.services.reads.PlaneClient", factory)
+    monkeypatch.setattr("app.services.writes.PlaneClient", factory)
+    result = await call(
+        server, "maintainer", "create_work_item", {"project_id": PROJECT, "name": "x", "module_id": MODULE}
+    )
+    assert result.is_error
+    assert created == [ISSUE]
+    assert deleted == [ISSUE]

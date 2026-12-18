@@ -42,6 +42,14 @@ class ModuleNotApplied(PlaneError):
     """
 
 
+class ModuleNotFound(PlaneError):
+    """No module with that id exists on the project.
+
+    Checked before a create so a mistyped module id cannot leave an orphan work
+    item behind (NOTES.md F10).
+    """
+
+
 class StateNotApplied(PlaneError):
     """Plane answered success but the work item is not in the state asked for.
 

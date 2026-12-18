@@ -19,8 +19,10 @@ from app.plane.client import PlaneClient
 from app.plane.errors import (
     DeleteNotConfirmed,
     ModuleNotApplied,
+    ModuleNotFound,
     NothingToUpdate,
     PermissionDenied,
+    PlaneError,
     PlaneNotFound,
     PlaneUpstreamError,
     StateNotApplied,
@@ -64,12 +66,22 @@ async def create_work_item(
         # Raises StateGroupForbidden / StateNotFound before anything is sent.
         await reads.require_settable_state(settings, token, project_id, body.state_id)
     async with _client(settings, token) as plane:
+        if module_id is not None:
+            # Prove the module exists *before* creating, so a typo cannot leave
+            # an orphan work item behind (NOTES.md F10).
+            await _require_module_exists(plane, project_id, module_id)
         row = await plane.create_work_item(project_id, body.payload())
         item_id = _created_id(row)
         if module_id is not None:
-            # Membership is a relation, set by its own call, not an issue field
-            # (NOTES.md F10). Do it before the read-back so the read is complete.
-            await _assign_module(plane, project_id, module_id, item_id)
+            try:
+                # Membership is a relation, set by its own call, not an issue
+                # field (NOTES.md F10).
+                await _assign_module(plane, project_id, module_id, item_id)
+            except PlaneError:
+                # The create already succeeded; do not leave an item with no
+                # module behind it. Roll it back, then let the error surface.
+                await _roll_back_create(plane, project_id, item_id)
+                raise
         if body.state_id is not None or module_id is not None:
             # The create response does not always expand `state` or reflect the
             # new membership; a follow-up read is cheap next to an item silently
@@ -78,8 +90,8 @@ async def create_work_item(
         item = WorkItem.model_validate(row)
         if module_id is not None:
             item = await _attach_modules(plane, project_id, item)
-    _require_state_applied(item, body.state_id)
-    _require_module_applied(item, module_id)
+        _require_state_applied(item, body.state_id)
+        _require_module_applied(item, module_id)
     return item
 
 
@@ -127,6 +139,28 @@ async def _attach_modules(plane: PlaneClient, project_id: str, item: WorkItem) -
     """Read an item's module membership from the relation and attach it."""
     membership = await reads.module_membership(plane, project_id)
     return item.with_modules(membership.get(item.id, []))
+
+
+async def _require_module_exists(plane: PlaneClient, project_id: str, module_id: str) -> None:
+    """Refuse a module id the project does not have, before any write."""
+    for module in await plane.list_modules(project_id):
+        if module["id"] == module_id:
+            return
+    raise ModuleNotFound(f"no module {module_id!r} on project {project_id!r}")
+
+
+async def _roll_back_create(plane: PlaneClient, project_id: str, issue_id: str) -> None:
+    """Delete a freshly created item whose module could not be set.
+
+    A create that fails after the item exists must not leave the orphan behind
+    (NOTES.md F10); the original error is what the caller sees.
+    """
+    try:
+        await plane.delete_work_item(project_id, issue_id)
+    except PlaneError:
+        # Rollback is best-effort; the caller's error is the one that matters,
+        # and a delete that did not take is caught by its own confirm-read.
+        pass
 
 
 async def _assign_module(plane: PlaneClient, project_id: str, module_id: str, issue_id: str) -> None:

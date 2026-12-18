@@ -226,9 +226,10 @@ async def test_get_work_item_exposes_its_module_and_assignees(server: GuardedSer
             ("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/modules/"): page(
                 [{"id": MODULE, "name": "Q4 Hardening"}]
             ),
-            # Membership lives in the relation, not on the issue.
+            # Membership lives in the relation; Plane's list endpoint returns the
+            # work items, not relation rows, so the row's own `id` is the issue.
             ("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/modules/{MODULE}/module-issues/"): page(
-                [{"id": "relation-1", "issue": issue}]
+                [{"id": issue, "name": "Move Caddy config"}]
             ),
         }
     )

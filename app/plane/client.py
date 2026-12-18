@@ -237,8 +237,16 @@ class PlaneClient:
     async def list_module_work_item_ids(self, project_id: str, module_id: str) -> list[str]:
         """The ids of the work items in a module: the membership relation.
 
-        Plane returns each row's `issue` either as an id string or as the
-        expanded item; both are reduced to the id here.
+        Plane's v1 `module-issues/` list has been seen returning two shapes:
+
+        * a *relation* row: ``{"id": <relation id>, "module": ..., "issue": <id or object>}``
+          (the shape the add endpoint documents); and
+        * a *work item* row: ``{"id": <issue id>, "name": ..., ...}``
+          (the shape the list endpoint's own example shows).
+
+        Reading only ``issue`` returns an empty list on the second shape, which
+        makes a write that worked look like a write that failed (NOTES.md F10).
+        This accepts both: `issue` when present, else the row's own `id`.
         """
         path = MODULE_ISSUES.format(project_id=project_id, module_id=module_id)
         rows = await self.list_all(path)
@@ -247,6 +255,9 @@ class PlaneClient:
             issue = row.get("issue")
             if isinstance(issue, dict):
                 issue = issue.get("id")
+            if not isinstance(issue, str) or not issue:
+                # No `issue` key: the row is the work item itself.
+                issue = row.get("id")
             if isinstance(issue, str) and issue:
                 ids.append(issue)
         return ids

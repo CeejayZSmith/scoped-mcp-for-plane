@@ -216,3 +216,34 @@ def test_token_is_frozen() -> None:
     token = Token.model_validate({"name": "x", "grant": "observer", "projects": [PROJECT]})
     with pytest.raises(ValidationError):
         token.grant = "maintainer"
+
+
+# --- module membership rows ----------------------------------------------------
+#
+# Plane's module-issues list has been seen in two shapes: relation rows that
+# carry the issue under `issue`, and work-item rows whose own `id` is the issue.
+# Reading only the first makes a working write look broken (NOTES.md F10).
+
+
+async def test_module_member_ids_are_read_from_relation_rows() -> None:
+    body = {"results": [{"id": "rel-1", "module": "m", "issue": "i1"}], "next_page_results": False}
+    plane, _ = client(lambda i, req: json_response(200, body))
+    ids = await plane.list_module_work_item_ids(PROJECT, "m")
+    await plane.aclose()
+    assert ids == ["i1"]
+
+
+async def test_module_member_ids_are_read_from_work_item_rows() -> None:
+    body = {"results": [{"id": "i1", "name": "item"}], "next_page_results": False}
+    plane, _ = client(lambda i, req: json_response(200, body))
+    ids = await plane.list_module_work_item_ids(PROJECT, "m")
+    await plane.aclose()
+    assert ids == ["i1"]
+
+
+async def test_module_member_ids_accept_an_expanded_issue_object() -> None:
+    body = {"results": [{"id": "rel-1", "issue": {"id": "i1", "name": "item"}}], "next_page_results": False}
+    plane, _ = client(lambda i, req: json_response(200, body))
+    ids = await plane.list_module_work_item_ids(PROJECT, "m")
+    await plane.aclose()
+    assert ids == ["i1"]
