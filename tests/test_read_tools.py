@@ -252,3 +252,62 @@ async def test_observers_see_only_the_readers(server: GuardedServer) -> None:
     assert all(tool.annotations is not None and tool.annotations.destructive_hint is False for tool in tools)
     # The human-readable title is a separate field, not an annotation.
     assert all(tool.title for tool in tools)
+
+
+# --- members and the archive ---------------------------------------------------
+#
+# Both endpoints are CE routes the read tools rely on: assignees come from the
+# project member list, and archived items live in their own collection, absent
+# from the normal work item list.
+
+
+async def test_list_members_returns_assignable_people(server: GuardedServer, patched: Any) -> None:
+    upstream = patched(
+        {
+            ("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/members/"): page(
+                [{"id": "77777777-7777-7777-7777-777777777777", "display_name": "Cejay", "email": "c@example.test"}]
+            )
+        }
+    )
+    token = as_token()
+    try:
+        async with Client(server) as c:
+            result = await c.call_tool("list_members", {"project_id": PROJECT})
+    finally:
+        reset(token)
+    assert result.structured_content is not None
+    assert result.structured_content["result"] == [
+        {"id": "77777777-7777-7777-7777-777777777777", "display_name": "Cejay", "email": "c@example.test"}
+    ]
+    assert len(upstream.requests) == 1
+
+
+async def test_list_members_refuses_a_project_outside_the_allowlist(server: GuardedServer, patched: Any) -> None:
+    upstream = patched({})
+    token = as_token()
+    try:
+        async with Client(server) as c:
+            result = await c.call_tool("list_members", {"project_id": OTHER_PROJECT})
+    finally:
+        reset(token)
+    assert result.is_error
+    assert upstream.requests == []
+
+
+async def test_list_archived_work_items_uses_the_archive_collection(server: GuardedServer, patched: Any) -> None:
+    archived = {
+        **WORK_ITEM,
+        "state": {"id": STATE_DONE, "name": "Done", "group": "completed"},
+        "archived_at": "2026-12-10",
+    }
+    upstream = patched({("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/archived-issues/"): page([archived])})
+    token = as_token()
+    try:
+        async with Client(server) as c:
+            result = await c.call_tool("list_archived_work_items", {"project_id": PROJECT})
+    finally:
+        reset(token)
+    assert result.structured_content is not None
+    assert [item["name"] for item in result.structured_content["result"]] == ["Move Caddy config"]
+    assert result.structured_content["result"][0]["state"]["group"] == "completed"
+    assert len(upstream.requests) == 1
