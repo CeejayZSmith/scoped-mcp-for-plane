@@ -33,8 +33,7 @@ The service listens on loopback at `http://127.0.0.1:8000/mcp` (Streamable HTTP)
 Setup writes client bearers to `.secrets/tokens`; give a client the value after
 `client=`. `app.check` performs the first verified read and fails on a bad key.
 
-See [setup](docs/setup.md) for scripted installs, presets, rotation and recovery,
-and [deployment](docs/deployment.md) for container clients and upgrades.
+See [setup](docs/setup.md) for scripted installs, presets, rotation and recovery.
 
 ## Why I built this
 
@@ -74,8 +73,7 @@ the target state's name in the upstream `states` allowlist.
 Among the grants, only `maintainer` includes delete; an explicit `permissions`
 list can grant `work_item:delete` on its own. Plane CE's `DELETE` hides the row
 from every API read; there is no purge or un-delete endpoint. Archive and
-restore are conditional on the upstream exposing those routes. See the
-[compatibility matrix and smoke checks](docs/plane-rest-v1.md).
+restore are conditional on the upstream exposing those routes.
 
 ## Architecture
 
@@ -128,9 +126,7 @@ missing or blank secret, an unknown grant or permission, a token shorter than
 
 ## Compatibility
 
-- **Self-hosted Plane CE v1.5.1** — live-tested, including pagination, writes,
-  module membership and the smoke checks in
-  [docs/plane-rest-v1.md](docs/plane-rest-v1.md).
+- **Self-hosted Plane CE v1.5.1** — live-tested
 - **Plane Cloud** — uses the public REST v1 contract (`https://api.plane.so`);
   not live-tested here. Run the smoke checks against a disposable project.
 - **Other self-hosted CE or Commercial versions** — not live-tested; check the
@@ -148,18 +144,11 @@ uv run uvicorn app.entrypoint:factory --factory --port 8000
 sh scripts/check-local.sh test   # also: lock, format, lint, types, shellcheck, wheel
 ```
 
-Point `PLANE_CONFIG_FILE` at your `config.json` for local runs. See
-[development checks](docs/checks.md) for every stage, Compose rendering and
-Docker verification, and the optional [disposable Plane lab](plane-lab/README.md)
-for live CE testing.
 
 ## Documentation
 
 - [First installation and recovery](docs/setup.md)
-- [Deployment, permissions and migration](docs/deployment.md)
-- [Plane REST v1 compatibility and smoke checks](docs/plane-rest-v1.md)
-- [Development checks](docs/checks.md)
-- `CHANGELOG.md` — dated record.
+- [CHANGELOG.md](CHANGELOG.md)
 
 > **Independent project.** Not affiliated with, endorsed by, or supported by
 > Plane. "Plane" is used only to describe compatibility. The server talks to
