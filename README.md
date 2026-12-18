@@ -113,7 +113,7 @@ and `In Progress`. Use the exact workflow names for your projects.
 | `list_labels` | `label:list` | A project's labels |
 | `list_members` | `member:list` | People who can be assigned work |
 | `list_work_items` | `work_item:list` | Work items, optionally by module/state/label |
-| `list_archived_work_items` | `archived:list` | Work items in the archive |
+| `list_archived_work_items` | `archived:list` | Work items in the archive where supported |
 | `get_work_item` | `work_item:get` | One work item, including its description |
 | `list_comments` | `comment:list` | A work item's comments |
 | `create_work_item` | `work_item:create` | Create a work item |
@@ -124,7 +124,8 @@ and `In Progress`. Use the exact workflow names for your projects.
 | `delete_work_item` | `work_item:delete` | Delete a work item (irreversible through the API) |
 
 Archive operations require corresponding upstream routes. Plane CE v1.5.1
-does not expose these through its public REST v1 API.
+does not expose these through its public REST v1 API. See the
+[compatibility matrix and smoke checks](docs/plane-rest-v1.md).
 
 Use UUIDs for resource arguments. On updates, omitted or `null` fields stay
 unchanged; `[]` clears labels or assignees. Setting `module_id` replaces existing
@@ -137,7 +138,7 @@ Plane CE's `DELETE` retains the row and hides it from every API read. There is
 **no purge endpoint and no un-delete endpoint**, not even for an admin; the
 web UI's 60-day Trash is not exposed over the API. So there is a single `delete`
 permission, and delete is permanent as far as the API is concerned. Archiving
-is the only reversible removal.
+is reversible where the upstream exposes it.
 
 ---
 

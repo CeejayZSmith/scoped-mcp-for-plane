@@ -4,8 +4,8 @@ Two properties matter here beyond the permission gate:
 
 * a delete is only reported as successful if the item is genuinely gone, so the
   upstream stubs the 404 that follows a real delete (NOTES.md F8);
-* archive and delete go to the CE routes, and archive follows exactly one POST,
-  restore exactly one DELETE.
+* archive attempts use one route. The success stubs cover deployments exposing
+  the route; CE v1.5.1 instead returns 404.
 """
 
 from __future__ import annotations
@@ -158,10 +158,10 @@ async def test_restore_deletes_the_archive_route(server: GuardedServer, upstream
     assert block.url.path.endswith(f"/issues/{ISSUE}/archive/")
 
 
-async def test_ce_refuses_to_archive_unfinished_work_as_a_tool_error(
+async def test_archive_preserves_a_workflow_validation_error(
     server: GuardedServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """CE answers 400 for a non-completed item; the model must read that."""
+    """An archive-capable upstream's validation message should reach the caller."""
     seen: list[httpx2.Request] = []
 
     async def handler(request: httpx2.Request) -> httpx2.Response:
@@ -178,6 +178,41 @@ async def test_ce_refuses_to_archive_unfinished_work_as_a_tool_error(
     result = await call_as(server, "maintainer", "archive_work_item", {"project_id": PROJECT, "issue_id": ISSUE})
     assert result.is_error
     assert "completed or cancelled" in (result.content[0].text or "")
+
+
+@pytest.mark.parametrize(
+    ("tool", "method", "suffix"),
+    [
+        ("list_archived_work_items", "GET", "archived-issues/"),
+        ("archive_work_item", "POST", f"issues/{ISSUE}/archive/"),
+        ("restore_archived_work_item", "DELETE", f"issues/{ISSUE}/archive/"),
+    ],
+)
+@pytest.mark.parametrize("status", [404, 405])
+async def test_missing_archive_capability_has_no_fallback(
+    server: GuardedServer, monkeypatch: pytest.MonkeyPatch, tool: str, method: str, suffix: str, status: int
+) -> None:
+    from app.plane.client import PlaneClient
+
+    seen = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        seen.append((request.method, request.url.path))
+        return httpx2.Response(status, json={"error": "Not Found"})
+
+    def factory(settings: Settings, *, api_key: str) -> PlaneClient:
+        return PlaneClient(settings, api_key=api_key, transport=httpx2.MockTransport(handler))
+
+    monkeypatch.setattr("app.services.reads.PlaneClient", factory)
+    monkeypatch.setattr("app.services.writes.PlaneClient", factory)
+    args = {"project_id": PROJECT}
+    if method != "GET":
+        args["issue_id"] = ISSUE
+    result = await call_as(server, "maintainer", tool, args)
+    assert result.is_error
+    message = result.content[0].text or ""
+    assert str(status) in message and "does not expose work item archive operations in REST v1" in message
+    assert seen == [(method, f"/api/v1/workspaces/demo/projects/{PROJECT}/{suffix}")]
 
 
 async def test_a_developer_cannot_archive(server: GuardedServer, upstream: Upstream) -> None:

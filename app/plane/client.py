@@ -21,6 +21,7 @@ import httpx2
 
 from app.config import Settings
 from app.plane.errors import (
+    ArchiveUnavailable,
     PlaneAuthError,
     PlaneNotFound,
     PlaneRateLimited,
@@ -39,7 +40,7 @@ LABELS = "/projects/{project_id}/labels/"
 WORK_ITEMS = "/projects/{project_id}/issues/"
 WORK_ITEM = "/projects/{project_id}/issues/{issue_id}/"
 COMMENTS = "/projects/{project_id}/issues/{issue_id}/comments/"
-# Archiving and unarchiving one work item: POST / DELETE on the same path.
+# Conditional archive routes; absent from CE v1.5.1's public router.
 ARCHIVE = "/projects/{project_id}/issues/{issue_id}/archive/"
 # Module membership: the authoritative list of work items in a module.
 MODULE_ISSUES = "/projects/{project_id}/modules/{module_id}/module-issues/"
@@ -154,11 +155,11 @@ class PlaneClient:
 
     # --- list endpoints ----------------------------------------------------
 
-    def _fetcher(self, path: str, params: Mapping[str, Any] | None = None) -> PageFetcher:
-        def fetch(query: Mapping[str, Any]) -> Any:
-            return self._request("GET", path, params=dict(query))
+    def _fetcher(self, path: str) -> PageFetcher:
+        async def fetch(params: Mapping[str, Any]) -> object:
+            return await self._request("GET", path, params=dict(params))
 
-        return fetch  # type: ignore[return-value]
+        return fetch
 
     async def list_all(self, path: str, *, params: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
@@ -189,6 +190,14 @@ class PlaneClient:
 
     async def list_work_items(self, project_id: str) -> list[dict[str, Any]]:
         return await self.list_all(WORK_ITEMS.format(project_id=project_id))
+
+    async def list_archived_work_items(self, project_id: str) -> list[dict[str, Any]]:
+        try:
+            return await self.list_all(ARCHIVED_WORK_ITEMS.format(project_id=project_id))
+        except PlaneUpstreamError as exc:
+            if exc.status_code in (404, 405):
+                raise ArchiveUnavailable(exc.status_code, "list archived work items") from exc
+            raise
 
     async def list_comments(self, project_id: str, issue_id: str) -> list[dict[str, Any]]:
         return await self.list_all(COMMENTS.format(project_id=project_id, issue_id=issue_id))
@@ -224,18 +233,35 @@ class PlaneClient:
         return result
 
     async def archive_work_item(self, project_id: str, issue_id: str) -> dict[str, Any]:
-        """Archive a work item. CE refuses items not in completed/cancelled."""
-        path = ARCHIVE.format(project_id=project_id, issue_id=issue_id)
-        await self._request("POST", path)
-        return await self.get_work_item(project_id, issue_id)
+        return await self._change_archive("POST", project_id, issue_id, "archive this work item")
 
     async def restore_archived_work_item(self, project_id: str, issue_id: str) -> dict[str, Any]:
-        """Unarchive a work item."""
+        return await self._change_archive("DELETE", project_id, issue_id, "restore this work item")
+
+    async def _change_archive(self, method: str, project_id: str, issue_id: str, operation: str) -> dict[str, Any]:
         path = ARCHIVE.format(project_id=project_id, issue_id=issue_id)
-        await self._request("DELETE", path)
+        try:
+            await self._request(method, path)
+        except PlaneUpstreamError as exc:
+            if exc.status_code in (404, 405):
+                raise ArchiveUnavailable(exc.status_code, operation) from exc
+            raise
         return await self.get_work_item(project_id, issue_id)
 
     # --- module membership ---------------------------------------------------
+
+    async def list_module_work_items(self, project_id: str, module_id: str) -> list[dict[str, Any]]:
+        path = MODULE_ISSUES.format(project_id=project_id, module_id=module_id)
+        items = []
+        for row in await self.list_all(path):
+            if "issue" not in row:
+                items.append(row)
+            else:
+                issue_id = _module_work_item_id(row)
+                if issue_id is None:
+                    raise PlaneUpstreamError(0, "unexpected module membership payload: missing work item ID")
+                items.append(await self.get_work_item(project_id, issue_id))
+        return items
 
     async def list_module_work_item_ids(self, project_id: str, module_id: str) -> list[str]:
         """The ids of the work items in a module: the membership relation.
@@ -253,17 +279,7 @@ class PlaneClient:
         """
         path = MODULE_ISSUES.format(project_id=project_id, module_id=module_id)
         rows = await self.list_all(path)
-        ids: list[str] = []
-        for row in rows:
-            issue = row.get("issue")
-            if isinstance(issue, dict):
-                issue = issue.get("id")
-            if not isinstance(issue, str) or not issue:
-                # No `issue` key: the row is the work item itself.
-                issue = row.get("id")
-            if isinstance(issue, str) and issue:
-                ids.append(issue)
-        return ids
+        return [issue_id for row in rows if (issue_id := _module_work_item_id(row)) is not None]
 
     async def add_work_item_to_module(self, project_id: str, module_id: str, issue_id: str) -> None:
         """Create the module↔issue relation. Membership is not an issue field."""
@@ -283,3 +299,10 @@ class PlaneClient:
         (NOTES.md, F8).
         """
         await self._request("DELETE", WORK_ITEM.format(project_id=project_id, issue_id=issue_id))
+
+
+def _module_work_item_id(row: Mapping[str, Any]) -> str | None:
+    issue = row.get("issue", row.get("id"))
+    if isinstance(issue, dict):
+        issue = issue.get("id")
+    return issue if isinstance(issue, str) and issue else None

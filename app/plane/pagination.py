@@ -1,9 +1,10 @@
 """Cursor pagination for Plane's v1 list endpoints.
 
-Plane's v1 API returns an envelope:
+Paginated v1 endpoints return an envelope:
 
     {"next_cursor": "20:1:0", "next_page_results": true, "results": [...], ...}
 
+Some collections, including CE v1.5.1 project members, return a bare array.
 The specification says "loop while `next_page_results` is true, passing `cursor`
 back". That is necessary but not sufficient. Verified against Plane's issue
 tracker (see NOTES.md, finding F5):
@@ -70,7 +71,9 @@ def _flatten(grouped: Any) -> list[dict[str, Any]]:
 
 def page_rows(envelope: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Extract the rows from one page of a list response."""
-    return _flatten(envelope.get("results", []))
+    if "results" not in envelope:
+        raise PaginationError(0, "unexpected list response: missing `results`")
+    return _flatten(envelope["results"])
 
 
 def pages_to_fetch(envelope: Mapping[str, Any]) -> bool:
@@ -88,7 +91,7 @@ async def iter_pages(
     """Yield each page's rows until the list is exhausted.
 
     `fetch` is called with the query parameters for one page and returns the
-    decoded envelope. It is passed in so that this module never imports the
+    decoded envelope or array. It is passed in so that this module never imports the
     HTTP client, and the loop can be tested without a network.
     """
     if per_page < 1:
@@ -102,6 +105,11 @@ async def iter_pages(
 
     for _ in range(1, max_pages + 1):
         envelope = await fetch(query)
+        if isinstance(envelope, list):
+            yield _flatten(envelope)
+            return
+        if not isinstance(envelope, Mapping):
+            raise PaginationError(0, "unexpected list response: expected a JSON array or paginated object")
         rows = page_rows(envelope)
 
         # Some CE versions repeat the first page for every cursor. If a page
@@ -141,4 +149,4 @@ class PageFetcher(Protocol):
     structurally.
     """
 
-    async def __call__(self, params: Mapping[str, Any]) -> Mapping[str, Any]: ...
+    async def __call__(self, params: Mapping[str, Any]) -> object: ...

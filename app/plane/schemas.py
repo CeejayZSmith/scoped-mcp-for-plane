@@ -152,14 +152,11 @@ class Comment(PlaneModel):
 
 
 def _state_fields(state_id: str | None) -> dict[str, Any]:
-    """The body field that sets a work item's state, spelled for every Plane.
+    """Send both state field spellings in one write.
 
-    The parameter this server takes is `state_id`, and that is what CE reads.
-    Other deployments (Cloud, and at least one CE release reported upstream)
-    read `state`, and either one silently ignores the spelling it does not
-    know: HTTP 200, `updated_at` moves, state unchanged (makeplane/plane-mcp-
-    server#183, NOTES.md F7). Sending both is the only body that works without
-    version sniffing.
+    CE v1.5.1 applies `state` and ignores a PATCH with only `state_id`.
+    Earlier reports documented both behaviors (NOTES.md F7); services
+    verify the returned state instead of relying on the HTTP status.
     """
     if state_id is None:
         return {}

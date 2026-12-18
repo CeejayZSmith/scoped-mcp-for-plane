@@ -158,5 +158,5 @@ def register_read_tools(server: GuardedServer, settings: Settings) -> None:
 def _actor_id(comment: dict[str, Any]) -> str | None:
     actor = comment.get("actor")
     if isinstance(actor, dict):
-        return actor.get("id")
-    return comment.get("created_by")
+        actor = actor.get("id")
+    return actor if isinstance(actor, str) and actor else comment.get("created_by")

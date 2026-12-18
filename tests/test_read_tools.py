@@ -138,6 +138,46 @@ async def test_list_projects_refuses_a_project_outside_the_allowlist(server: Gua
     assert upstream.requests == []
 
 
+@pytest.mark.parametrize(
+    ("tool", "route", "row", "expected"),
+    [
+        (
+            "list_modules",
+            "modules/",
+            {"id": MODULE, "name": "Integration", "status": "started", "description": "", "project": PROJECT},
+            {"id": MODULE, "name": "Integration", "status": "started", "description": ""},
+        ),
+        (
+            "list_states",
+            "states/",
+            {"id": STATE_TODO, "name": "Todo", "group": "unstarted", "sequence": 10.0, "project": PROJECT},
+            {"id": STATE_TODO, "name": "Todo", "group": "unstarted"},
+        ),
+        (
+            "list_labels",
+            "labels/",
+            {"id": LABEL_OPS, "name": "Synthetic", "color": "#AAAAAA", "parent": None, "project": PROJECT},
+            {"id": LABEL_OPS, "name": "Synthetic", "color": "#AAAAAA"},
+        ),
+    ],
+)
+async def test_list_project_catalogue(
+    server: GuardedServer, patched: Any, tool: str, route: str, row: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    path = f"/api/v1/workspaces/demo/projects/{PROJECT}/{route}"
+    upstream = patched({("GET", path): page([row])})
+    token = as_token("observer")
+    try:
+        async with Client(server) as c:
+            result = await c.call_tool(tool, {"project_id": PROJECT})
+    finally:
+        reset(token)
+    assert result.structured_content == {"result": [expected]}
+    (request,) = upstream.requests
+    assert request.method == "GET" and request.url.path == path
+    assert request.headers["X-API-Key"]
+
+
 async def test_list_work_items_paginates_across_pages(server: GuardedServer, patched: Any) -> None:
     first = dict(WORK_ITEM)
     second = {**WORK_ITEM, "id": "77777777-7777-7777-7777-777777777777", "name": "Second"}
@@ -175,24 +215,35 @@ async def test_list_work_items_filters_state_client_side(server: GuardedServer, 
     assert [item["id"] for item in result.structured_content["result"]] == [other["id"]]
 
 
-async def test_list_work_items_filters_module_through_module_endpoint(server: GuardedServer, patched: Any) -> None:
+@pytest.mark.parametrize("shape", ["work_item", "relation_id", "relation_object"])
+async def test_list_work_items_filters_module_through_module_endpoint(
+    server: GuardedServer, patched: Any, shape: str
+) -> None:
+    issue = WORK_ITEM["id"]
+    row = WORK_ITEM
+    if shape != "work_item":
+        row = {"id": "relation-1", "module": MODULE, "issue": issue if shape == "relation_id" else {"id": issue}}
     upstream = patched(
         {
             ("GET", f"/api/v1/workspaces/demo/projects/{PROJECT}/modules/"): page(
                 [{"id": MODULE, "name": "Q4 Hardening"}]
             ),
-            ("GET", f"/api/v1/workspaces/demo/projects/{PROJECT}/modules/{MODULE}/module-issues/"): page([WORK_ITEM]),
+            ("GET", f"/api/v1/workspaces/demo/projects/{PROJECT}/modules/{MODULE}/module-issues/"): page([row]),
+            ("GET", f"/api/v1/workspaces/demo/projects/{PROJECT}/issues/{issue}/"): WORK_ITEM,
         }
     )
     token = as_token()
     try:
         async with Client(server) as c:
-            result = await c.call_tool("list_work_items", {"project_id": PROJECT, "module_id": MODULE})
+            result = await c.call_tool(
+                "list_work_items",
+                {"project_id": PROJECT, "module_id": MODULE, "state_id": STATE_TODO, "label_id": LABEL_OPS},
+            )
     finally:
         reset(token)
     assert result.structured_content is not None
     items = result.structured_content["result"]
-    assert len(items) == 1
+    assert [item["id"] for item in items] == [issue]
     # The item now reports the module it is in, by id and name.
     assert items[0]["modules"] == [{"id": MODULE, "name": "Q4 Hardening"}]
     # The project's full work item list must not have been requested.
@@ -257,12 +308,20 @@ async def test_get_work_item_with_no_module_reports_an_empty_list(server: Guarde
     assert result.structured_content["modules"] == []
 
 
-async def test_list_comments(server: GuardedServer, patched: Any) -> None:
+@pytest.mark.parametrize(
+    "author",
+    [
+        {"actor": {"id": "user-1"}},
+        {"actor": "user-1", "created_by": "other-user"},
+        {"created_by": "user-1"},
+    ],
+)
+async def test_list_comments(server: GuardedServer, patched: Any, author: dict[str, Any]) -> None:
     issue = WORK_ITEM["id"]
     patched(
         {
             ("GET", f"/api/v1/workspaces/demo/projects/{PROJECT}/issues/{issue}/comments/"): page(
-                [{"id": "c1", "comment_html": "<p>hi</p>", "actor": {"id": "user-1"}}]
+                [{"id": "c1", "comment_html": "<p>hi</p>", **author}]
             )
         }
     )
@@ -302,18 +361,32 @@ async def test_observers_see_only_the_readers(server: GuardedServer) -> None:
 
 # --- members and the archive ---------------------------------------------------
 #
-# Both endpoints are CE routes the read tools rely on: assignees come from the
-# project member list, and archived items live in their own collection, absent
-# from the normal work item list.
+# CE v1.5.1 returns member rows directly. The archived collection success
+# fixture below is conditional; CE v1.5.1 has no public archive route.
 
 
-async def test_list_members_returns_assignable_people(server: GuardedServer, patched: Any) -> None:
-    upstream = patched(
+@pytest.fixture
+def member_rows() -> list[dict[str, Any]]:
+    """Reduced, synthetic reproduction of the CE v1.5.1 member payload."""
+    return [
         {
-            ("GET", f"/api/v1/workspaces/demo/projects/{PROJECT}/members/"): page(
-                [{"id": "77777777-7777-7777-7777-777777777777", "display_name": "Test User", "email": "c@example.test"}]
-            )
+            "id": "77777777-7777-7777-7777-777777777777",
+            "first_name": "Test",
+            "last_name": "User",
+            "display_name": "Test User",
+            "email": "c@example.test",
+            "avatar": "",
+            "avatar_url": None,
         }
+    ]
+
+
+@pytest.mark.parametrize("paged", [False, True])
+async def test_list_members_returns_assignable_people(
+    server: GuardedServer, patched: Any, member_rows: list[dict[str, Any]], paged: bool
+) -> None:
+    upstream = patched(
+        {("GET", f"/api/v1/workspaces/demo/projects/{PROJECT}/members/"): page(member_rows) if paged else member_rows}
     )
     token = as_token()
     try:

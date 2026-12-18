@@ -92,5 +92,16 @@ class PlaneNotFound(PlaneUpstreamError):
     """Plane reports the resource does not exist (404)."""
 
 
+class ArchiveUnavailable(PlaneUpstreamError):
+    """The archive route or its target is unavailable on the connected API."""
+
+    def __init__(self, status_code: int, operation: str) -> None:
+        super().__init__(
+            status_code,
+            f"cannot {operation}: Plane CE v1.5.1 does not expose work item archive operations in REST v1. "
+            "On deployments that support this route, check the project and work item IDs and their visibility.",
+        )
+
+
 class PlaneRateLimited(PlaneUpstreamError):
     """Plane asked us to slow down (429)."""

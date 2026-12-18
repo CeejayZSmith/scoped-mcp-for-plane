@@ -13,7 +13,7 @@ from typing import Any, get_args
 from pydantic import ValidationError
 
 from app.config import Settings, Token
-from app.plane.client import ARCHIVED_WORK_ITEMS, MODULE_ISSUES, PlaneClient
+from app.plane.client import PlaneClient
 from app.plane.errors import PermissionDenied, StateNotFound
 from app.plane.schemas import LabelRef, MemberRef, Module, Project, StateGroup, StateRef, WorkItem
 
@@ -74,10 +74,10 @@ async def list_members(settings: Settings, token: Token, project_id: str) -> lis
 
 
 async def list_archived(settings: Settings, token: Token, project_id: str) -> list[WorkItem]:
-    """Archived work items. CE archives only completed or cancelled items."""
+    """Archived work items where the deployment exposes the archive route."""
     settings.check_tool(token, "list_archived_work_items", project_id)
     async with _client(settings, token) as plane:
-        rows = await plane.list_all(ARCHIVED_WORK_ITEMS.format(project_id=project_id))
+        rows = await plane.list_archived_work_items(project_id)
     return [WorkItem.model_validate(row) for row in rows]
 
 
@@ -104,8 +104,7 @@ async def list_work_items(
     settings.check_tool(token, "list_work_items", project_id)
     async with _client(settings, token) as plane:
         if module_id is not None:
-            path = MODULE_ISSUES.format(project_id=project_id, module_id=module_id)
-            rows = await plane.list_all(path)
+            rows = await plane.list_module_work_items(project_id, module_id)
         else:
             rows = await plane.list_work_items(project_id)
 

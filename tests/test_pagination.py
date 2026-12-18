@@ -42,11 +42,11 @@ def envelope(
 class Scripted:
     """A fetch callable that replays a scripted list of envelopes."""
 
-    def __init__(self, pages: list[dict[str, Any]]) -> None:
+    def __init__(self, pages: list[object]) -> None:
         self.pages = pages
         self.queries: list[Mapping[str, Any]] = []
 
-    async def __call__(self, params: Mapping[str, Any]) -> Mapping[str, Any]:
+    async def __call__(self, params: Mapping[str, Any]) -> object:
         self.queries.append(dict(params))
         index = len(self.queries) - 1
         if index >= len(self.pages):
@@ -76,7 +76,7 @@ class EndlessRepeats:
         )
 
 
-async def collect(pages: list[dict[str, Any]], **kwargs: Any) -> list[dict[str, Any]]:
+async def collect(pages: list[object], **kwargs: Any) -> list[dict[str, Any]]:
     fetcher = Scripted(pages)
     rows: list[dict[str, Any]] = []
     async for page in iter_pages(fetcher, **kwargs):
@@ -114,6 +114,17 @@ async def test_single_page_stops_immediately() -> None:
     fetcher = Scripted([envelope([{"id": "a"}])])
     [page async for page in iter_pages(fetcher)]
     assert len(fetcher.queries) == 1
+
+
+@pytest.mark.parametrize("rows", [[], [{"id": "a"}]])
+async def test_array_is_a_complete_collection(rows: list[dict[str, Any]]) -> None:
+    assert await collect([rows]) == rows
+
+
+@pytest.mark.parametrize("payload", [None, {"message": "not a collection"}])
+async def test_invalid_collection_response_has_a_useful_error(payload: object) -> None:
+    with pytest.raises(PaginationError, match="unexpected list response"):
+        await collect([payload])
 
 
 # --- the CE failure modes (NOTES.md F5) -------------------------------------
