@@ -13,7 +13,7 @@ You need Docker Compose 2.24.4+ and a Plane personal API key. From a fresh
 checkout:
 
 ```sh
-SOURCE_REVISION="$(git rev-parse HEAD)" docker compose build scoped-mcp-for-plane
+docker compose build scoped-mcp-for-plane
 docker compose run --rm setup
 docker compose up -d --wait scoped-mcp-for-plane
 docker compose exec scoped-mcp-for-plane python -m app.check

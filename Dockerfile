@@ -22,9 +22,6 @@ RUN UV_PROJECT_ENVIRONMENT=/opt/build uv sync --locked --only-group build --no-b
 COPY app ./app
 
 ARG VERSION
-ARG SOURCE_REVISION
-RUN printf '%s\n' "$SOURCE_REVISION" | grep -Eq '^([0-9a-f]{40}|[0-9a-f]{64})$' \
-    || { echo "Set SOURCE_REVISION to the full Git commit SHA" >&2; exit 1; }
 RUN uv build --wheel --no-build-isolation --python /opt/build/bin/python \
     && uv pip install --python /opt/venv/bin/python --no-deps dist/*.whl \
     && /opt/venv/bin/python -I -c "import app.entrypoint, app.setup, app.check" \
@@ -34,10 +31,8 @@ RUN uv build --wheel --no-build-isolation --python /opt/build/bin/python \
 FROM base AS runtime
 
 ARG VERSION
-ARG SOURCE_REVISION
 LABEL org.opencontainers.image.title="Scoped MCP for Plane" \
       org.opencontainers.image.version="${VERSION}" \
-      org.opencontainers.image.revision="${SOURCE_REVISION}" \
       org.opencontainers.image.licenses="MIT"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \

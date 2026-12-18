@@ -3,7 +3,7 @@
 Use Docker Compose 2.24.4+ in a fresh checkout. Run:
 
 ```sh
-SOURCE_REVISION="$(git rev-parse HEAD)" docker compose build scoped-mcp-for-plane
+docker compose build scoped-mcp-for-plane
 docker compose run --rm setup
 docker compose up -d --wait scoped-mcp-for-plane
 docker compose exec scoped-mcp-for-plane python -m app.check
@@ -40,7 +40,7 @@ every project each Plane key can access. State permissions are independent.
 Feed JSON on stdin from a protected file outside the checkout or a secret manager:
 
 ```sh
-SOURCE_REVISION="$(git rev-parse HEAD)" docker compose build scoped-mcp-for-plane
+docker compose build scoped-mcp-for-plane
 docker compose run --rm -T setup --json < /private/setup.json
 ```
 
