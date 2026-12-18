@@ -37,3 +37,17 @@ def test_an_absent_state_is_not_sent_as_null() -> None:
 def test_a_blank_state_is_refused_rather_than_sent() -> None:
     with pytest.raises(ValueError):
         CreateWorkItem(name="x", state_id="")
+
+
+def test_module_id_is_never_part_of_the_issue_body() -> None:
+    """Membership is a relation, not an issue field (NOTES.md F10).
+
+    Sending `module_id` here is what produced the original silent no-op: Plane
+    ignores an unknown key and answers success. It is not a field of the body at
+    all, so it cannot be sent by accident.
+    """
+    with pytest.raises(ValueError):
+        CreateWorkItem(name="x", module_id=STATE)  # type: ignore[call-arg]
+    with pytest.raises(ValueError):
+        UpdateWorkItem(module_id=STATE)  # type: ignore[call-arg]
+    assert "module_id" not in CreateWorkItem(name="x").payload()

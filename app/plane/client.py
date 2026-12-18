@@ -44,6 +44,8 @@ COMMENTS = "/projects/{project_id}/issues/{issue_id}/comments/"
 ARCHIVE = "/projects/{project_id}/issues/{issue_id}/archive/"
 # Module membership: the authoritative list of work items in a module.
 MODULE_ISSUES = "/projects/{project_id}/modules/{module_id}/module-issues/"
+# One membership row: DELETE removes it, leaving the work item itself alone.
+MODULE_ISSUE = "/projects/{project_id}/modules/{module_id}/module-issues/{issue_id}/"
 # People who may be assigned work in a project.
 PROJECT_MEMBERS = "/projects/{project_id}/members/"
 # Archived items are their own collection; they are absent from the normal list.
@@ -229,6 +231,35 @@ class PlaneClient:
         path = ARCHIVE.format(project_id=project_id, issue_id=issue_id)
         await self._request("DELETE", path)
         return await self.get_work_item(project_id, issue_id)
+
+    # --- module membership ---------------------------------------------------
+
+    async def list_module_work_item_ids(self, project_id: str, module_id: str) -> list[str]:
+        """The ids of the work items in a module: the membership relation.
+
+        Plane returns each row's `issue` either as an id string or as the
+        expanded item; both are reduced to the id here.
+        """
+        path = MODULE_ISSUES.format(project_id=project_id, module_id=module_id)
+        rows = await self.list_all(path)
+        ids: list[str] = []
+        for row in rows:
+            issue = row.get("issue")
+            if isinstance(issue, dict):
+                issue = issue.get("id")
+            if isinstance(issue, str) and issue:
+                ids.append(issue)
+        return ids
+
+    async def add_work_item_to_module(self, project_id: str, module_id: str, issue_id: str) -> None:
+        """Create the module↔issue relation. Membership is not an issue field."""
+        path = MODULE_ISSUES.format(project_id=project_id, module_id=module_id)
+        await self._request("POST", path, json={"issues": [issue_id]})
+
+    async def remove_work_item_from_module(self, project_id: str, module_id: str, issue_id: str) -> None:
+        """Delete the module↔issue relation. The work item itself is untouched."""
+        path = MODULE_ISSUE.format(project_id=project_id, module_id=module_id, issue_id=issue_id)
+        await self._request("DELETE", path)
 
     async def delete_work_item(self, project_id: str, issue_id: str) -> None:
         """Delete a work item.

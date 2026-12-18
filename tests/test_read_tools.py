@@ -55,6 +55,12 @@ def patched(monkeypatch: pytest.MonkeyPatch) -> Callable[[dict[tuple[str, str], 
     """Point PlaneClient at a scripted upstream."""
 
     def install(routes: dict[tuple[str, str], Any]) -> Upstream:
+        # Every read of a work item now consults its module membership, so the
+        # module list must always be answerable. Tests add members below.
+        routes = {
+            ("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/modules/"): page([]),
+            **routes,
+        }
         upstream = Upstream(routes)
 
         def client_factory(settings: Settings, *, api_key: str, transport: Any = None) -> Any:
@@ -171,7 +177,14 @@ async def test_list_work_items_filters_state_client_side(server: GuardedServer, 
 
 async def test_list_work_items_filters_module_through_module_endpoint(server: GuardedServer, patched: Any) -> None:
     upstream = patched(
-        {("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/modules/{MODULE}/module-issues/"): page([WORK_ITEM])}
+        {
+            ("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/modules/"): page(
+                [{"id": MODULE, "name": "Q4 Hardening"}]
+            ),
+            ("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/modules/{MODULE}/module-issues/"): page(
+                [WORK_ITEM]
+            ),
+        }
     )
     token = as_token()
     try:
@@ -180,9 +193,13 @@ async def test_list_work_items_filters_module_through_module_endpoint(server: Gu
     finally:
         reset(token)
     assert result.structured_content is not None
-    assert len(result.structured_content["result"]) == 1
+    items = result.structured_content["result"]
+    assert len(items) == 1
+    # The item now reports the module it is in, by id and name.
+    assert items[0]["modules"] == [{"id": MODULE, "name": "Q4 Hardening"}]
     # The project's full work item list must not have been requested.
-    assert all("module-issues" in str(r.url.path) for r in upstream.requests)
+    paths = [str(r.url.path) for r in upstream.requests]
+    assert not any(path.endswith("/issues/") for path in paths)
 
 
 async def test_list_work_items_limit_caps_results(server: GuardedServer, patched: Any) -> None:
@@ -198,9 +215,23 @@ async def test_list_work_items_limit_caps_results(server: GuardedServer, patched
     assert len(result.structured_content["result"]) == 2
 
 
-async def test_get_work_item_returns_description(server: GuardedServer, patched: Any) -> None:
+async def test_get_work_item_exposes_its_module_and_assignees(server: GuardedServer, patched: Any) -> None:
     issue = WORK_ITEM["id"]
-    patched({("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/issues/{issue}/"): WORK_ITEM})
+    patched(
+        {
+            ("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/issues/{issue}/"): {
+                **WORK_ITEM,
+                "assignees": [{"id": "77777777-7777-7777-7777-777777777777", "display_name": "Cejay"}],
+            },
+            ("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/modules/"): page(
+                [{"id": MODULE, "name": "Q4 Hardening"}]
+            ),
+            # Membership lives in the relation, not on the issue.
+            ("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/modules/{MODULE}/module-issues/"): page(
+                [{"id": "relation-1", "issue": issue}]
+            ),
+        }
+    )
     token = as_token()
     try:
         async with Client(server) as c:
@@ -209,6 +240,22 @@ async def test_get_work_item_returns_description(server: GuardedServer, patched:
         reset(token)
     assert result.structured_content is not None
     assert result.structured_content["description_html"] == "<p>do it</p>"
+    assert result.structured_content["modules"] == [{"id": MODULE, "name": "Q4 Hardening"}]
+    assert result.structured_content["assignees"] == ["77777777-7777-7777-7777-777777777777"]
+
+
+async def test_get_work_item_with_no_module_reports_an_empty_list(server: GuardedServer, patched: Any) -> None:
+    issue = WORK_ITEM["id"]
+    patched({("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/issues/{issue}/"): WORK_ITEM})
+    token = as_token()
+    try:
+        async with Client(server) as c:
+            result = await c.call_tool("get_work_item", {"project_id": PROJECT, "issue_id": issue})
+    finally:
+        reset(token)
+    assert not result.is_error, result.content
+    assert result.structured_content is not None
+    assert result.structured_content["modules"] == []
 
 
 async def test_list_comments(server: GuardedServer, patched: Any) -> None:

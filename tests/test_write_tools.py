@@ -12,7 +12,7 @@ from typing import Any
 
 import httpx2
 import pytest
-from conftest import ISSUE, OTHER_PROJECT, PROJECT, STATE_DONE, STATE_TODO, settings
+from conftest import ISSUE, MODULE, OTHER_PROJECT, PROJECT, STATE_DONE, STATE_TODO, settings
 from mcp import Client
 
 from app import auth
@@ -31,6 +31,14 @@ class Upstream:
 
     def __init__(self) -> None:
         self.requests: list[httpx2.Request] = []
+        # Work item id → set of module ids it is a member of. The write tests
+        # drive this so a module assignment can be read back.
+        self.membership: dict[str, set[str]] = {}
+        # Modules the project has; tests shrink/extend this.
+        self.modules: list[dict[str, Any]] = [{"id": MODULE, "name": "Q4 Hardening"}]
+        # When False, an add-to-module call answers success but changes nothing,
+        # modelling a Plane that ignores the relation write.
+        self.module_write_sticks = True
 
     async def handle(self, request: httpx2.Request) -> httpx2.Response:
         self.requests.append(request)
@@ -39,6 +47,10 @@ class Upstream:
             return httpx2.Response(200, json={"results": STATES, "next_page_results": False})
         if request.method == "POST" and path.endswith("/comments/"):
             return httpx2.Response(201, json={"id": "comment-1", "comment_html": "<p>ok</p>"})
+        if path.endswith("/modules/"):
+            return httpx2.Response(200, json={"results": self.modules, "next_page_results": False})
+        if "/module-issues/" in path:
+            return self._module_issues(request, path)
         if request.method in ("POST", "PATCH") and path.endswith("/issues/"):
             return httpx2.Response(
                 201 if request.method == "POST" else 200,
@@ -67,6 +79,31 @@ class Upstream:
                 },
             )
         return httpx2.Response(404, json={"detail": f"no route {request.method} {path}"})
+
+    def _module_issues(self, request: httpx2.Request, path: str) -> httpx2.Response:
+        import json
+
+        parts = path.rstrip("/").split("/")
+        module_id = parts[parts.index("modules") + 1]
+        if request.method == "GET":
+            rows = [
+                {"id": f"rel-{m}", "issue": item}
+                for item, mods in self.membership.items()
+                for m in mods
+                if m == module_id
+            ]
+            return httpx2.Response(200, json={"results": rows, "next_page_results": False})
+        if request.method == "POST":
+            issues = json.loads(request.content)["issues"]
+            if self.module_write_sticks:
+                for issue in issues:
+                    self.membership.setdefault(issue, set()).add(module_id)
+            return httpx2.Response(201, json={"ok": True})
+        if request.method == "DELETE":
+            issue_id = parts[-1]
+            self.membership.get(issue_id, set()).discard(module_id)
+            return httpx2.Response(204)
+        return httpx2.Response(405)
 
     def transport(self) -> httpx2.MockTransport:
         return httpx2.MockTransport(self.handle)
@@ -388,3 +425,90 @@ async def test_a_create_whose_state_did_not_stick_is_an_error(
     )
     assert result.is_error
     assert STATE_TODO in (result.content[0].text or "")
+
+
+# --- module membership ---------------------------------------------------------
+#
+# Module membership is a relation on the module's own endpoint, not an issue
+# field; Plane ignores a `module_id` in the issue body (NOTES.md F10). The tests
+# below prove the second call is made, that the item is moved rather than left
+# in two modules, and that a write Plane ignored is an error, not a success.
+
+
+async def test_create_work_item_files_the_item_in_the_module(server: GuardedServer, upstream: Upstream) -> None:
+    import json
+
+    result = await call(
+        server, "maintainer", "create_work_item", {"project_id": PROJECT, "name": "x", "module_id": MODULE}
+    )
+    assert not result.is_error, result.content
+    assert result.structured_content is not None
+    # The module is on the item the model reads back, by id and name.
+    assert result.structured_content["modules"] == [{"id": MODULE, "name": "Q4 Hardening"}]
+    # module_id was never sent in the issue body, only as the relation call.
+    posts = [r for r in upstream.requests if r.method == "POST"]
+    issue_post = next(r for r in posts if r.url.path.endswith("/issues/"))
+    assert "module_id" not in json.loads(issue_post.content)
+    relation_posts = [r for r in posts if "/module-issues/" in r.url.path]
+    assert len(relation_posts) == 1
+    assert json.loads(relation_posts[0].content) == {"issues": [ISSUE]}
+    assert upstream.membership[ISSUE] == {MODULE}
+
+
+async def test_update_work_item_moves_the_item_into_the_module(server: GuardedServer, upstream: Upstream) -> None:
+    upstream.membership[ISSUE] = set()
+    result = await call(
+        server, "maintainer", "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "module_id": MODULE}
+    )
+    assert not result.is_error, result.content
+    assert result.structured_content is not None
+    assert result.structured_content["modules"] == [{"id": MODULE, "name": "Q4 Hardening"}]
+    assert upstream.membership[ISSUE] == {MODULE}
+
+
+async def test_update_moves_the_item_out_of_its_old_module(server: GuardedServer, upstream: Upstream) -> None:
+    other = "99999999-9999-9999-9999-999999999999"
+    upstream.modules = [{"id": MODULE, "name": "Q4 Hardening"}, {"id": other, "name": "Next"}]
+    upstream.membership[ISSUE] = {other}
+    result = await call(
+        server, "maintainer", "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "module_id": MODULE}
+    )
+    assert not result.is_error, result.content
+    # Exactly one module: filing elsewhere is a move, not an add.
+    assert upstream.membership[ISSUE] == {MODULE}
+
+
+async def test_update_with_only_a_module_is_not_nothing_to_update(server: GuardedServer, upstream: Upstream) -> None:
+    result = await call(
+        server, "maintainer", "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "module_id": MODULE}
+    )
+    assert not result.is_error, result.content
+
+
+async def test_a_module_assignment_plane_ignores_is_an_error(server: GuardedServer, upstream: Upstream) -> None:
+    upstream.module_write_sticks = False
+    result = await call(
+        server, "maintainer", "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "module_id": MODULE}
+    )
+    assert result.is_error
+    assert MODULE in (result.content[0].text or "")
+
+
+async def test_module_assignment_needs_its_own_permission(server: GuardedServer, upstream: Upstream) -> None:
+    # `developer` holds work_item:update:module; a hand-built token that only
+    # updates work items must be refused before Plane sees the call.
+    from app.config import Token
+
+    token = auth._current_token.set(
+        Token.model_validate({"name": "editor", "permissions": ["work_item:update"], "projects": [PROJECT]})
+    )
+    try:
+        async with Client(server) as c:
+            result = await c.call_tool(
+                "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "module_id": MODULE}
+            )
+    finally:
+        auth._current_token.reset(token)
+    assert result.is_error
+    assert "work_item:update:module" in (result.content[0].text or "")  # type: ignore[union-attr]
+    assert wrote(upstream) == []

@@ -2,6 +2,45 @@
 
 Dated record of decisions and changes. Newest first.
 
+## 2026-12-10 — fix: `module_id` was silently ignored, and no read exposed modules
+
+Reported against the deployed server: `create_work_item` / `update_work_item`
+with a `module_id` reported success and filed nothing, and no read tool showed a
+work item's module, so the failure was invisible from the client.
+
+### Fixed
+
+- **Module membership is written as a relation** (`app/services/writes.py`,
+  `app/plane/client.py`): Plane has no `module_id` field on an issue — membership
+  is created and deleted on the module's own `module-issues/` endpoint. A module
+  assignment is now a second call after the create or update, and any other
+  module membership is removed first, so `module_id` files an item in exactly
+  one module (NOTES.md F10).
+- **The write is verified**: membership is read back and a module that did not
+  take raises `ModuleNotApplied` → a tool error, not a success.
+- **`module_id` is gone from the issue body** (`app/plane/schemas.py`): it is not
+  a field there, so it can no longer be sent and silently dropped.
+- **Modules are exposed on read** (`app/plane/schemas.py`,
+  `app/services/reads.py`, `app/mcp/tools/reads.py`): `get_work_item`,
+  `list_work_items`, `list_archived_work_items` and every write response now
+  return `modules` as `{id, name}`, read from the relation rather than the issue.
+- **`assignees` is exposed on read** for the same reason: it was writable but
+  invisible, which is the class of bug this change is about.
+- **`update_work_item` with only a `module_id`** is a valid update, not
+  "nothing to update".
+
+### Added
+
+- `scripts/backfill_modules.py`: applies an explicit `{issue_id: module_id}`
+  mapping to items created before the fix. Operator-run, never inferred from
+  titles, and safe to run twice.
+
+### Tests
+
+- Module assignment writes the relation, moves between modules, is an error
+  when Plane ignores it, and needs `work_item:update:module` (all before Plane
+  is called). Reads expose module id+name and assignees. 169 offline tests.
+
 ## 2026-12-10 — per-token permissions replace consumer profiles
 
 The server is rebuilt around tokens and permissions. Nothing is public yet, so

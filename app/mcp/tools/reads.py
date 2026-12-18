@@ -45,6 +45,8 @@ def _summary_item(item: WorkItem) -> dict[str, Any]:
         "priority": item.priority,
         "state": _summary_state(item.state) if isinstance(item.state, StateRef) else item.state,
         "labels": item.label_ids,
+        "assignees": item.assignee_ids,
+        "modules": [{"id": module.id, "name": module.name} for module in item.modules],
         "created_at": item.created_at,
         "updated_at": item.updated_at,
     }

@@ -33,6 +33,15 @@ class NothingToUpdate(PlaneConfigError):
     """An update was requested with no fields to change."""
 
 
+class ModuleNotApplied(PlaneError):
+    """Plane answered success but the work item is not in the module asked for.
+
+    Module membership is a relation set by a second call; a call that returned
+    success but left the relation unchanged is a failure, not a success (the
+    same rule as StateNotApplied, NOTES.md F7/F10).
+    """
+
+
 class StateNotApplied(PlaneError):
     """Plane answered success but the work item is not in the state asked for.
 

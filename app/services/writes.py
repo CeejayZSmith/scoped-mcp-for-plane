@@ -18,6 +18,7 @@ from app.config import FIELD_PERMISSIONS, Settings, Token
 from app.plane.client import PlaneClient
 from app.plane.errors import (
     DeleteNotConfirmed,
+    ModuleNotApplied,
     NothingToUpdate,
     PermissionDenied,
     PlaneNotFound,
@@ -39,7 +40,14 @@ def _client(settings: Settings, token: Token) -> PlaneClient:
     return PlaneClient(settings, api_key=settings.upstream_for(token).plane_key.get_secret_value())
 
 
-async def create_work_item(settings: Settings, token: Token, project_id: str, body: CreateWorkItem) -> WorkItem:
+async def create_work_item(
+    settings: Settings,
+    token: Token,
+    project_id: str,
+    body: CreateWorkItem,
+    *,
+    module_id: str | None = None,
+) -> WorkItem:
     settings.check_can(token, "work_item:create")
     settings.check_project(token, project_id)
     _check_fields(
@@ -48,7 +56,7 @@ async def create_work_item(settings: Settings, token: Token, project_id: str, bo
             "state_id": body.state_id is not None,
             "priority": body.priority is not None,
             "labels": body.labels is not None,
-            "module_id": body.module_id is not None,
+            "module_id": module_id is not None,
             "assignee_ids": body.assignees is not None,
         },
     )
@@ -57,12 +65,21 @@ async def create_work_item(settings: Settings, token: Token, project_id: str, bo
         await reads.require_settable_state(settings, token, project_id, body.state_id)
     async with _client(settings, token) as plane:
         row = await plane.create_work_item(project_id, body.payload())
-        if body.state_id is not None:
-            # The create response does not always expand `state`; a follow-up read
-            # is cheap next to a work item silently filed in the wrong state.
-            row = await plane.get_work_item(project_id, _created_id(row))
-    item = WorkItem.model_validate(row)
+        item_id = _created_id(row)
+        if module_id is not None:
+            # Membership is a relation, set by its own call, not an issue field
+            # (NOTES.md F10). Do it before the read-back so the read is complete.
+            await _assign_module(plane, project_id, module_id, item_id)
+        if body.state_id is not None or module_id is not None:
+            # The create response does not always expand `state` or reflect the
+            # new membership; a follow-up read is cheap next to an item silently
+            # filed in the wrong state or module.
+            row = await plane.get_work_item(project_id, item_id)
+        item = WorkItem.model_validate(row)
+        if module_id is not None:
+            item = await _attach_modules(plane, project_id, item)
     _require_state_applied(item, body.state_id)
+    _require_module_applied(item, module_id)
     return item
 
 
@@ -72,6 +89,8 @@ async def update_work_item(
     project_id: str,
     issue_id: str,
     body: UpdateWorkItem,
+    *,
+    module_id: str | None = None,
 ) -> WorkItem:
     settings.check_can(token, "work_item:update")
     settings.check_project(token, project_id)
@@ -81,20 +100,57 @@ async def update_work_item(
             "state_id": body.state_id is not None,
             "priority": body.priority is not None,
             "labels": body.labels is not None,
-            "module_id": body.module_id is not None,
+            "module_id": module_id is not None,
             "assignee_ids": body.assignees is not None,
         },
     )
     if body.state_id is not None:
         await reads.require_settable_state(settings, token, project_id, body.state_id)
     payload = body.payload()
-    if not payload:
+    if not payload and module_id is None:
         raise NothingToUpdate("nothing to update: supply at least one field")
     async with _client(settings, token) as plane:
-        row = await plane.update_work_item(project_id, issue_id, payload)
-    item = WorkItem.model_validate(row)
+        if payload:
+            row = await plane.update_work_item(project_id, issue_id, payload)
+        else:
+            row = await plane.get_work_item(project_id, issue_id)
+        item = WorkItem.model_validate(row)
+        if module_id is not None:
+            await _assign_module(plane, project_id, module_id, issue_id)
+            item = await _attach_modules(plane, project_id, item)
     _require_state_applied(item, body.state_id)
+    _require_module_applied(item, module_id)
     return item
+
+
+async def _attach_modules(plane: PlaneClient, project_id: str, item: WorkItem) -> WorkItem:
+    """Read an item's module membership from the relation and attach it."""
+    membership = await reads.module_membership(plane, project_id)
+    return item.with_modules(membership.get(item.id, []))
+
+
+async def _assign_module(plane: PlaneClient, project_id: str, module_id: str, issue_id: str) -> None:
+    """Put a work item in a module, its only module.
+
+    A `module_id` means "file it here", so any other module membership is
+    removed first: an item that quietly stays in two modules is the same class
+    of silent lie as a state that did not stick (NOTES.md F10).
+    """
+    for current in await plane.list_modules(project_id):
+        if current["id"] != module_id:
+            if issue_id in await plane.list_module_work_item_ids(project_id, current["id"]):
+                await plane.remove_work_item_from_module(project_id, current["id"], issue_id)
+    await plane.add_work_item_to_module(project_id, module_id, issue_id)
+
+
+def _require_module_applied(item: WorkItem, requested: str | None) -> None:
+    if requested is None:
+        return
+    if requested not in item.module_ids:
+        raise ModuleNotApplied(
+            f"Plane accepted the request but the work item is in modules {item.module_ids!r}, not "
+            f"{[requested]!r}: the module assignment was not applied"
+        )
 
 
 def _created_id(row: dict[str, Any]) -> str:

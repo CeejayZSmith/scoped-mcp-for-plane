@@ -72,13 +72,14 @@ def register_write_tools(server: GuardedServer, settings: Settings) -> None:
         body = CreateWorkItem(
             name=name,
             description_html=description_html,
-            module_id=module_id,
             state_id=state_id,
             labels=label_ids,
             assignees=assignee_ids,
             priority=priority,  # type: ignore[arg-type]
         )
-        item: WorkItem = await _guard(settings, token, writes.create_work_item(settings, token, project_id, body))
+        item: WorkItem = await _guard(
+            settings, token, writes.create_work_item(settings, token, project_id, body, module_id=module_id)
+        )
         return _summary_item(item)
 
     @server.tool(title="Update work item", annotations=UPDATE)
@@ -104,14 +105,15 @@ def register_write_tools(server: GuardedServer, settings: Settings) -> None:
         body = UpdateWorkItem(
             name=name,
             description_html=description_html,
-            module_id=module_id,
             state_id=state_id,
             labels=label_ids,
             assignees=assignee_ids,
             priority=priority,  # type: ignore[arg-type]
         )
         item: WorkItem = await _guard(
-            settings, token, writes.update_work_item(settings, token, project_id, issue_id, body)
+            settings,
+            token,
+            writes.update_work_item(settings, token, project_id, issue_id, body, module_id=module_id),
         )
         return _summary_item(item)
 

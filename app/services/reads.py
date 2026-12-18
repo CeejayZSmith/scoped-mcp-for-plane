@@ -95,22 +95,55 @@ async def list_work_items(
         else:
             rows = await plane.list_work_items(project_id)
 
-    items = [WorkItem.model_validate(row) for row in rows]
+        items = [WorkItem.model_validate(row) for row in rows]
 
-    if state_id is not None:
-        items = [item for item in items if item.state_id == state_id]
-    if label_id is not None:
-        items = [item for item in items if label_id in item.label_ids]
+        if state_id is not None:
+            items = [item for item in items if item.state_id == state_id]
+        if label_id is not None:
+            items = [item for item in items if label_id in item.label_ids]
+
+        if module_id is not None:
+            # The module's own list is the authoritative membership, so the
+            # module is known without probing every other module.
+            name = await _module_name(plane, project_id, module_id)
+            items = [item.with_modules([{"id": module_id, "name": name}]) for item in items]
+        else:
+            membership = await module_membership(plane, project_id)
+            items = [item.with_modules(membership.get(item.id, [])) for item in items]
+
     if limit is not None and limit >= 0:
         items = items[:limit]
     return items
+
+
+async def _module_name(plane: PlaneClient, project_id: str, module_id: str) -> str:
+    for module in await plane.list_modules(project_id):
+        if module["id"] == module_id:
+            return str(module.get("name", ""))
+    return ""
+
+
+async def module_membership(plane: PlaneClient, project_id: str) -> dict[str, list[dict[str, str]]]:
+    """Work item id → the modules it is in, across the whole project.
+
+    Plane does not return a work item's modules on the issue. Membership lives
+    in each module's own relation, so it is read there (NOTES.md F10).
+    """
+    by_item: dict[str, list[dict[str, str]]] = {}
+    for module in await plane.list_modules(project_id):
+        ref = {"id": module["id"], "name": str(module.get("name", ""))}
+        for issue_id in await plane.list_module_work_item_ids(project_id, module["id"]):
+            by_item.setdefault(issue_id, []).append(ref)
+    return by_item
 
 
 async def get_work_item(settings: Settings, token: Token, project_id: str, issue_id: str) -> WorkItem:
     settings.check_project(token, project_id)
     async with _client(settings, token) as plane:
         row = await plane.get_work_item(project_id, issue_id)
-    return WorkItem.model_validate(row)
+        item = WorkItem.model_validate(row)
+        membership = await module_membership(plane, project_id)
+    return item.with_modules(membership.get(issue_id, []))
 
 
 async def list_comments(settings: Settings, token: Token, project_id: str, issue_id: str) -> list[dict[str, Any]]:

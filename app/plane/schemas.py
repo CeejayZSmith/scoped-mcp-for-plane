@@ -69,6 +69,13 @@ class MemberRef(PlaneModel):
     email: str | None = None
 
 
+class ModuleRef(PlaneModel):
+    """A module, possibly nested inside a work item."""
+
+    id: Uuid
+    name: str = ""
+
+
 class WorkItem(PlaneModel):
     id: Uuid
     name: str = ""
@@ -81,6 +88,10 @@ class WorkItem(PlaneModel):
     state: StateRef | str | None = None
     labels: list[LabelRef | str] = Field(default_factory=list)
     assignees: list[MemberRef | str] = Field(default_factory=list)
+    # Module membership is a many-to-many relation, not an issue field. Plane
+    # never returns it on the issue, so this is populated by the read service
+    # from the module-issues relation, not parsed from the issue payload.
+    modules: list[ModuleRef] = Field(default_factory=list)
     created_at: str | None = None
     updated_at: str | None = None
 
@@ -101,6 +112,20 @@ class WorkItem(PlaneModel):
     @property
     def assignee_ids(self) -> list[str]:
         return [member.id if isinstance(member, MemberRef) else member for member in self.assignees]
+
+    @property
+    def module_ids(self) -> list[str]:
+        return [module.id for module in self.modules]
+
+    def with_modules(self, modules: list[dict[str, str]]) -> WorkItem:
+        """A copy of this item with its module membership set.
+
+        `model_copy(update=...)` skips validation, so the modules are round-tripped
+        through validation to become `ModuleRef`s.
+        """
+        data = self.model_dump()
+        data["modules"] = modules
+        return WorkItem.model_validate(data)
 
 
 class Comment(PlaneModel):
@@ -130,13 +155,18 @@ def _state_fields(state_id: str | None) -> dict[str, Any]:
 
 
 class CreateWorkItem(BaseModel):
-    """Request body for POST .../issues/."""
+    """Request body for POST .../issues/.
+
+    `module_id` is deliberately absent: module membership is a many-to-many
+    relation set through the module's own endpoint, not an issue field. Plane
+    ignores an unknown `module_id` in the body rather than rejecting it, so
+    sending one here reported success while filing nothing (NOTES.md F10).
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     name: Annotated[str, Field(min_length=1, max_length=255)]
     description_html: Html | None = None
-    module_id: Uuid | None = None
     state_id: Uuid | None = None
     labels: list[Uuid] | None = None
     assignees: list[Uuid] | None = None
@@ -149,13 +179,15 @@ class CreateWorkItem(BaseModel):
 
 
 class UpdateWorkItem(BaseModel):
-    """Request body for PATCH .../issues/{id}/. Only supplied fields are sent."""
+    """Request body for PATCH .../issues/{id}/. Only supplied fields are sent.
+
+    `module_id` is absent for the same reason as on create.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     name: Annotated[str, Field(min_length=1, max_length=255)] | None = None
     description_html: Html | None = None
-    module_id: Uuid | None = None
     state_id: Uuid | None = None
     labels: list[Uuid] | None = None
     assignees: list[Uuid] | None = None
