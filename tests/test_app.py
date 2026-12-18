@@ -7,20 +7,22 @@ the MCP transport together.
 
 from __future__ import annotations
 
+import logging
+import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from conftest import OWUI_TOKEN, PROJECT, settings
 from mcp import Client
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
-from mcp_http import initialize, tool_names
+from mcp_http import initialize, rpc, tool_names
 from starlette.testclient import TestClient
 
 from app import auth
-from app.auth import SessionOwners
 from app.config import Settings, Token
-from app.main import create_app
+from app.main import build_mcp_app, create_app
 from app.mcp.server import GuardedServer, current_user
 
 AGENT_TOKEN = "tok_agent_" + "b" * 40
@@ -194,19 +196,73 @@ def test_the_delete_tool_is_listed_only_for_a_token_that_holds_it(client: TestCl
 # --- session binding over the wire ----------------------------------------------
 
 
-def test_a_second_token_cannot_reuse_a_session(client: TestClient) -> None:
+def test_session_ownership_and_termination(client: TestClient, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO)
     session_id, rw_headers = initialize(client, OWUI_TOKEN)
     stolen = {**rw_headers, "authorization": f"Bearer {AGENT_TOKEN}"}
-    response = client.post(
-        "/mcp", headers=stolen, json={"jsonrpc": "2.0", "id": 9, "method": "tools/list", "params": {}}
-    )
-    assert response.status_code == 404
-    assert session_id
+    message = {"jsonrpc": "2.0", "id": 9, "method": "tools/list", "params": {}}
+    for _ in range(3):
+        assert client.post("/mcp", headers=stolen, json=message).status_code == 404
+        assert client.delete("/mcp", headers=stolen).status_code == 404
+    assert client.delete("/mcp", headers={**rw_headers, "host": "wrong.invalid"}).status_code == 421
+    assert "delete_work_item" in tool_names(client, rw_headers)
+    assert client.delete("/mcp", headers=rw_headers).status_code == 200
+    for headers in (rw_headers, stolen):
+        assert client.post("/mcp", headers=headers, json=message).status_code == 404
+    assert session_id not in caplog.text
+    assert OWUI_TOKEN not in caplog.text and AGENT_TOKEN not in caplog.text
 
 
-def test_session_owners_table_tracks_creation() -> None:
-    owners = SessionOwners()
-    token = _token()
-    assert owners.claim("s1", token)
-    assert owners.claim("s1", token)
-    assert owners.owner("s1") is token
+def test_concurrent_clients_keep_their_scope(client: TestClient) -> None:
+    def use_session(bearer: str) -> tuple[bool, str]:
+        _, headers = initialize(client, bearer)
+        writable = "create_work_item" in tool_names(client, headers)
+        # Both outcomes are local: hidden tool or out-of-scope project.
+        result = rpc(
+            client,
+            headers,
+            "tools/call",
+            name="create_work_item",
+            arguments={"name": "out of scope", "project_id": "aaaaaaaa-0000-0000-0000-000000000000"},
+        )
+        return writable, str(result)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        writer, reader = pool.map(use_session, [OWUI_TOKEN, AGENT_TOKEN])
+    assert writer[0] and "not in the allowlist" in writer[1]
+    assert not reader[0] and "not available to this token" in reader[1]
+
+
+def test_duplicate_identity_headers_do_not_change_an_existing_session(client: TestClient) -> None:
+    _, headers = initialize(client, OWUI_TOKEN)
+    for name, value, status in (("authorization", f"Bearer {AGENT_TOKEN}", 401), ("mcp-session-id", "other", 400)):
+        assert client.delete("/mcp", headers=[*headers.items(), (name, value)]).status_code == status
+    assert client.delete("/mcp", headers=headers).status_code == 200
+
+
+def test_refused_open_and_unknown_ids_do_not_consume_the_only_slot() -> None:
+    config = app_settings()
+    server, app = build_mcp_app(config, session_idle_timeout=1800)
+    server.session_manager.max_sessions = 1
+    with TestClient(auth.BearerAuthMiddleware(app, settings=config), base_url="http://plane-mcp") as client:
+        headers = {"authorization": f"Bearer {OWUI_TOKEN}"}
+        assert client.post("/mcp", headers={**headers, "host": "wrong.invalid"}, json={}).status_code == 421
+        assert client.delete("/mcp", headers={**headers, "mcp-session-id": "unknown"}).status_code == 404
+        _, owner = initialize(client, OWUI_TOKEN)
+        assert client.post("/mcp", headers=headers, json={}).status_code == 503
+        assert client.delete("/mcp", headers=owner).status_code == 200
+        _, other = initialize(client, AGENT_TOKEN)
+        assert "create_work_item" not in tool_names(client, other)
+    with TestClient(create_app(config), base_url="http://plane-mcp") as restarted:
+        assert restarted.delete("/mcp", headers=other).status_code == 404
+
+
+def test_unknown_sessions_and_idle_expiry() -> None:
+    with TestClient(create_app(app_settings(), session_idle_timeout=0.1), base_url="http://plane-mcp") as client:
+        _, headers = initialize(client, OWUI_TOKEN)
+        for index in range(5):
+            bad = {**headers, "mcp-session-id": f"unknown-{index}"}
+            assert client.delete("/mcp", headers=bad).status_code == 404
+        time.sleep(0.25)
+        assert client.delete("/mcp", headers=headers).status_code == 404
+        assert initialize(client, OWUI_TOKEN)[0] != headers["mcp-session-id"]

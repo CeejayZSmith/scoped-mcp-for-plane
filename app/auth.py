@@ -6,11 +6,8 @@ Three things live here, and they are deliberately separate:
    time, fail-closed.
 2. A Starlette middleware that *requires* a credential on the MCP endpoint and
    puts the resolved token in a context variable for the duration of the request.
-3. A session→token table. The SDK only binds a session to the credential that
-   created it when it owns authentication; because we authenticate in our own
-   middleware, we must do the binding ourselves. Without it any valid token
-   could attach to another token's `Mcp-Session-Id` and have tools run as that
-   token. See NOTES.md, finding F2.
+3. An opaque principal per credential. The SDK binds that principal to the
+   transport it creates and owns the entire session lifecycle.
 
 The identity context variable survives into tool calls: the SDK copies the
 request context into the session task, which a probe verified (NOTES.md, F3).
@@ -19,9 +16,12 @@ request context into the session task, which a probe verified (NOTES.md, F3).
 from __future__ import annotations
 
 import contextvars
+import hmac
 import logging
-from dataclasses import dataclass, field
+import secrets
 
+from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
+from mcp.server.auth.provider import AccessToken
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -29,8 +29,6 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from app.config import Settings, Token
 
 logger = logging.getLogger(__name__)
-
-SESSION_HEADER = "mcp-session-id"
 
 # The token resolved from the bearer credential for the current request.
 _current_token: contextvars.ContextVar[Token | None] = contextvars.ContextVar("plane_mcp_token", default=None)
@@ -42,10 +40,10 @@ def current_token() -> Token | None:
 
 
 def _bearer_token(headers: Headers) -> str | None:
-    value = headers.get("authorization")
-    if value is None:
+    values = headers.getlist("authorization")
+    if len(values) != 1:
         return None
-    scheme, _, token = value.partition(" ")
+    scheme, _, token = values[0].partition(" ")
     if scheme.lower() != "bearer" or not token.strip():
         return None
     return token.strip()
@@ -59,30 +57,22 @@ def _unauthorized(message: str) -> Response:
     )
 
 
-@dataclass
-class SessionOwners:
-    """Maps `Mcp-Session-Id` to the token that opened it.
+def _omit_session_details(record: logging.LogRecord) -> bool:
+    # These two SDK transports interpolate session IDs, including untrusted
+    # request headers, in both informational messages and warnings.
+    if "session" not in record.getMessage().lower():
+        return True
+    if record.levelno < logging.WARNING:
+        return False
+    # Keep a diagnostic for rejections, capacity limits and crashed sessions.
+    record.msg = "MCP session error" if record.levelno >= logging.ERROR else "MCP session request rejected"
+    record.args = ()
+    return True
 
-    In-memory and per-process, which matches the SDK's own stateful sessions: a
-    session lives in one process and is discarded when it ends. Single worker is
-    the documented deployment (NOTES.md, F4).
-    """
 
-    owners: dict[str, Token] = field(default_factory=dict)
-
-    def claim(self, session_id: str, token: Token) -> bool:
-        """Register `token` as owner, or confirm it already is. False means someone else owns it."""
-        existing = self.owners.get(session_id)
-        if existing is None:
-            self.owners[session_id] = token
-            return True
-        return existing is token
-
-    def owner(self, session_id: str) -> Token | None:
-        return self.owners.get(session_id)
-
-    def release(self, session_id: str) -> None:
-        self.owners.pop(session_id, None)
+def protect_transport_logs() -> None:
+    for name in ("mcp.server.streamable_http", "mcp.server.streamable_http_manager"):
+        logging.getLogger(name).addFilter(_omit_session_details)
 
 
 class BearerAuthMiddleware:
@@ -92,10 +82,10 @@ class BearerAuthMiddleware:
     context variable is set directly on the task that receives the request.
     """
 
-    def __init__(self, app: ASGIApp, *, settings: Settings, sessions: SessionOwners) -> None:
+    def __init__(self, app: ASGIApp, *, settings: Settings) -> None:
         self.app = app
         self.settings = settings
-        self.sessions = sessions
+        self._identity_key = secrets.token_bytes(32)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -114,22 +104,16 @@ class BearerAuthMiddleware:
             await _unauthorized("Authentication required")(scope, receive, send)
             return
 
-        session_id = headers.get(SESSION_HEADER)
-        if session_id is not None and not self.sessions.claim(session_id, token):
-            # Answer exactly as if the session did not exist, as the SDK does.
-            logger.warning("rejected request for session %s: credential belongs to a different token", session_id[:64])
-            self.sessions.release(session_id)
-            await JSONResponse(
-                {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Session not found"}},
-                status_code=404,
-            )(scope, receive, send)
+        if len(headers.getlist("mcp-session-id")) > 1:
+            await Response(status_code=400)(scope, receive, send)
             return
 
+        # The SDK compares client_id, not token contents. Names, grants and
+        # upstreams need not uniquely identify the presenting credential.
+        principal = hmac.digest(self._identity_key, bearer.encode(), "sha256").hex()
+        user = AuthenticatedUser(AccessToken(token="", client_id=principal, scopes=sorted(token.effective_permissions)))
         reset = _current_token.set(token)
         try:
-            await self.app(scope, receive, send)
+            await self.app({**scope, "user": user}, receive, send)
         finally:
             _current_token.reset(reset)
-            # DELETE ends an MCP session; forget its owner so the table cannot grow without bound.
-            if session_id is not None and scope["method"] == "DELETE":
-                self.sessions.release(session_id)

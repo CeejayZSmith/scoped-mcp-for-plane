@@ -26,23 +26,18 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Mount, Route
 
-from app.auth import BearerAuthMiddleware, SessionOwners
+from app.auth import BearerAuthMiddleware, protect_transport_logs
 from app.config import Settings
 from app.mcp.server import GuardedServer
 from app.mcp.tools.registry import register_tools
 
 
 def transport_security(settings: Settings) -> TransportSecuritySettings:
-    """Allowlist exactly the Host values Open WebUI and local probes use.
-
-    Without this the SDK accepts only localhost and answers 421 to every
-    request arriving as `plane-mcp:8000` (NOTES.md F1).
-    """
+    """Allow the configured MCP client hosts, including the Compose service."""
     return TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
         allowed_hosts=list(settings.plane_mcp_allowed_hosts),
-        # Open WebUI is server-side, so it sends no Origin. Nothing browser-based
-        # is allowed to talk to this service.
+        # Server-side clients send no browser Origin.
         allowed_origins=[],
     )
 
@@ -52,18 +47,20 @@ async def health(request: Request) -> Response:
     return JSONResponse({"status": "ok"})
 
 
-def build_mcp_app(settings: Settings) -> tuple[GuardedServer, Starlette]:
+def build_mcp_app(settings: Settings, *, session_idle_timeout: float) -> tuple[GuardedServer, Starlette]:
     """The MCP server object and its ASGI app, before auth is wrapped around it."""
     mcp = GuardedServer("plane-mcp", settings=settings)
     register_tools(mcp, settings)
-    app = mcp.streamable_http_app(transport_security=transport_security(settings))
+    app = mcp.streamable_http_app(
+        transport_security=transport_security(settings), session_idle_timeout=session_idle_timeout
+    )
     return mcp, app
 
 
-def create_app(settings: Settings) -> Starlette:
+def create_app(settings: Settings, *, session_idle_timeout: float = 1800) -> Starlette:
     """Build the full application."""
-    mcp, mcp_app = build_mcp_app(settings)
-    sessions = SessionOwners()
+    protect_transport_logs()
+    mcp, mcp_app = build_mcp_app(settings, session_idle_timeout=session_idle_timeout)
 
     @asynccontextmanager
     async def lifespan(_: Starlette) -> AsyncIterator[None]:
@@ -77,7 +74,7 @@ def create_app(settings: Settings) -> Starlette:
     authenticated = Starlette(
         routes=[Mount("/", app=mcp_app)],
         middleware=[
-            Middleware(BearerAuthMiddleware, settings=settings, sessions=sessions),
+            Middleware(BearerAuthMiddleware, settings=settings),
         ],
     )
 

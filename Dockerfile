@@ -43,6 +43,5 @@ RUN python -c "import app.entrypoint, app.setup, app.check"
 
 EXPOSE 8000
 
-# One worker on purpose: MCP sessions and the session→consumer table are
-# in-process (NOTES.md F4).
+# One worker on purpose: the SDK keeps authenticated sessions in-process.
 CMD ["uvicorn", "app.entrypoint:factory", "--factory", "--host", "0.0.0.0", "--port", "8000"]

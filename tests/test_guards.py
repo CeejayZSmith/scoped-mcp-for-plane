@@ -288,52 +288,31 @@ async def call_middleware(
     app: RecordingApp,
     settings: Settings,
     headers: dict[str, str],
-    session_id: str | None = None,
-    sessions: auth.SessionOwners | None = None,
-) -> tuple[httpx2.Response, auth.SessionOwners]:
-    from starlette.testclient import TestClient
-
-    if sessions is None:
-        sessions = auth.SessionOwners()
-    wrapped = auth.BearerAuthMiddleware(app, settings=settings, sessions=sessions)
-
-    hdrs = dict(headers)
-    if session_id is not None:
-        hdrs["mcp-session-id"] = session_id
-
-    with TestClient(wrapped, base_url="http://plane-mcp") as client:
-        response = client.get("/mcp", headers=hdrs)
-    return response, sessions
-
-
-async def delete_session(
-    settings: Settings, headers: dict[str, str], session_id: str, sessions: auth.SessionOwners
 ) -> httpx2.Response:
     from starlette.testclient import TestClient
 
-    app = RecordingApp()
-    wrapped = auth.BearerAuthMiddleware(app, settings=settings, sessions=sessions)
+    wrapped = auth.BearerAuthMiddleware(app, settings=settings)
     with TestClient(wrapped, base_url="http://plane-mcp") as client:
-        return client.delete("/mcp", headers={**headers, "mcp-session-id": session_id})
+        return client.get("/mcp", headers=headers)
 
 
 async def test_no_token_is_401() -> None:
     app = RecordingApp()
-    response, _ = await call_middleware(app, make_settings(), {})
+    response = await call_middleware(app, make_settings(), {})
     assert response.status_code == 401
     assert app.calls == 0
 
 
 async def test_unknown_token_is_401() -> None:
     app = RecordingApp()
-    response, _ = await call_middleware(app, make_settings(), {"authorization": "Bearer nope"})
+    response = await call_middleware(app, make_settings(), {"authorization": "Bearer nope"})
     assert response.status_code == 401
     assert app.calls == 0
 
 
 async def test_valid_token_reaches_app_with_identity() -> None:
     app = RecordingApp()
-    response, _ = await call_middleware(app, make_settings(), {"authorization": f"Bearer {AGENT_TOKEN}"})
+    response = await call_middleware(app, make_settings(), {"authorization": f"Bearer {AGENT_TOKEN}"})
     assert response.status_code == 200
     assert app.seen_token is not None
     assert app.seen_token.name == "readonly-agent"
@@ -344,35 +323,3 @@ async def test_identity_does_not_leak_to_the_next_request() -> None:
     settings = make_settings()
     await call_middleware(app, settings, {"authorization": f"Bearer {AGENT_TOKEN}"})
     assert auth.current_token() is None
-
-
-async def test_session_hijack_by_another_token_is_refused() -> None:
-    """F2: a second token must not reuse the first token's session id."""
-    app = RecordingApp()
-    settings = make_settings()
-    response, sessions = await call_middleware(
-        app, settings, {"authorization": f"Bearer {OWUI_TOKEN}"}, session_id="session-1"
-    )
-    assert response.status_code == 200
-    assert sessions.owner("session-1") is not None
-
-    hijack = RecordingApp()
-    response, _ = await call_middleware(
-        hijack,
-        settings,
-        {"authorization": f"Bearer {AGENT_TOKEN}"},
-        session_id="session-1",
-        sessions=sessions,
-    )
-    assert response.status_code == 404
-    assert hijack.calls == 0
-
-
-async def test_deleting_a_session_releases_it() -> None:
-    app = RecordingApp()
-    settings = make_settings()
-    headers = {"authorization": f"Bearer {OWUI_TOKEN}"}
-    _, sessions = await call_middleware(app, settings, headers, session_id="session-2")
-    response = await delete_session(settings, headers, "session-2", sessions)
-    assert response.status_code == 200
-    assert sessions.owner("session-2") is None
