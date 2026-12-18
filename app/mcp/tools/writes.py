@@ -11,14 +11,12 @@ from __future__ import annotations
 
 from typing import Annotated, Any
 
-from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from app.config import Settings, Token
+from app.config import Settings
 from app.mcp.server import GuardedServer, current_user
-from app.mcp.tools.reads import IssueId, ProjectId, _summary_item
-from app.plane.errors import PlaneError
+from app.mcp.tools.common import IssueId, ProjectId, run_service, summary_item
 from app.plane.schemas import (
     CommentHtml,
     CreateComment,
@@ -27,7 +25,6 @@ from app.plane.schemas import (
     Priority,
     ResourceId,
     UpdateWorkItem,
-    WorkItem,
     WorkItemTitle,
 )
 from app.services import writes
@@ -40,13 +37,6 @@ DESTRUCTIVE = ToolAnnotations(read_only_hint=False, destructive_hint=True, idemp
 Description = Annotated[Html | None, Field(description="HTML description; an empty string clears the text")]
 PriorityInput = Annotated[Priority | None, Field(description="Plane priority; use 'none' for no priority")]
 StateId = Annotated[ResourceId | None, Field(description="Target state UUID; completion requires explicit permission")]
-
-
-async def _guard(settings: Settings, token: Token, call: Any) -> Any:
-    try:
-        return await call
-    except PlaneError as exc:
-        raise ToolError(str(exc)) from exc
 
 
 def register_write_tools(server: GuardedServer, settings: Settings) -> None:
@@ -77,10 +67,8 @@ def register_write_tools(server: GuardedServer, settings: Settings) -> None:
             assignees=assignee_ids,
             priority=priority,
         )
-        item: WorkItem = await _guard(
-            settings, token, writes.create_work_item(settings, token, project_id, body, module_id=module_id)
-        )
-        return _summary_item(item)
+        item = await run_service(writes.create_work_item(settings, token, project_id, body, module_id=module_id))
+        return summary_item(item)
 
     @server.tool(title="Update work item", annotations=DESTRUCTIVE)
     async def update_work_item(
@@ -115,12 +103,10 @@ def register_write_tools(server: GuardedServer, settings: Settings) -> None:
             assignees=assignee_ids,
             priority=priority,
         )
-        item: WorkItem = await _guard(
-            settings,
-            token,
-            writes.update_work_item(settings, token, project_id, issue_id, body, module_id=module_id),
+        item = await run_service(
+            writes.update_work_item(settings, token, project_id, issue_id, body, module_id=module_id)
         )
-        return _summary_item(item)
+        return summary_item(item)
 
     @server.tool(title="Create comment", annotations=ADDITIVE)
     async def create_comment(
@@ -131,32 +117,27 @@ def register_write_tools(server: GuardedServer, settings: Settings) -> None:
         """Append a new HTML comment to a work item. Repeating the call creates another comment."""
         token = current_user()
         body = CreateComment(comment_html=comment_html)
-        created = await _guard(settings, token, writes.create_comment(settings, token, project_id, issue_id, body))
+        created = await run_service(writes.create_comment(settings, token, project_id, issue_id, body))
         return {
-            "id": created.get("id"),
-            "comment_html": created.get("comment_html", comment_html),
-            "created_at": created.get("created_at"),
+            "id": created.id,
+            "comment_html": created.comment_html if "comment_html" in created.model_fields_set else comment_html,
+            "created_at": created.created_at,
         }
 
     @server.tool(title="Archive work item", annotations=DESTRUCTIVE)
     async def archive_work_item(project_id: ProjectId, issue_id: IssueId) -> dict[str, Any]:
         """Remove a work item from the active list by archiving it, where supported by the Plane API."""
-        token = current_user()
-        item: WorkItem = await _guard(settings, token, writes.archive_work_item(settings, token, project_id, issue_id))
-        return {**_summary_item(item), "archived_at": item.archived_at}
+        item = await run_service(writes.archive_work_item(settings, current_user(), project_id, issue_id))
+        return {**summary_item(item), "archived_at": item.archived_at}
 
     @server.tool(title="Restore archived work item", annotations=ADDITIVE)
     async def restore_archived_work_item(project_id: ProjectId, issue_id: IssueId) -> dict[str, Any]:
         """Return an archived item to the active list where supported. This cannot recover a deleted item."""
-        token = current_user()
-        item: WorkItem = await _guard(
-            settings, token, writes.restore_archived_work_item(settings, token, project_id, issue_id)
-        )
-        return {**_summary_item(item), "archived_at": item.archived_at}
+        item = await run_service(writes.restore_archived_work_item(settings, current_user(), project_id, issue_id))
+        return {**summary_item(item), "archived_at": item.archived_at}
 
     @server.tool(title="Delete work item", annotations=DESTRUCTIVE)
     async def delete_work_item(project_id: ProjectId, issue_id: IssueId) -> dict[str, Any]:
         """Delete a work item and check it is no longer readable. This server cannot undo deletion."""
-        token = current_user()
-        await _guard(settings, token, writes.delete_work_item(settings, token, project_id, issue_id))
+        await run_service(writes.delete_work_item(settings, current_user(), project_id, issue_id))
         return {"id": issue_id, "deleted": True}

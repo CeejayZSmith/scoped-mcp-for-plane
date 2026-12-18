@@ -316,13 +316,14 @@ async def test_read_timeout_retries_without_leaking_transport_details(
 
 async def test_create_work_item_posts_json() -> None:
     def handler(index: int, request: httpx2.Request) -> httpx2.Response:
-        return json_response(201, {"id": "new-id", "name": json.loads(request.content)["name"]})
+        return json_response(201, {"id": "new-id", "name": json.loads(request.content)["name"], "priority": "custom"})
 
     plane, recorder = client(handler)
     result = await plane.create_work_item(PROJECT, {"name": "Switch to Caddy"})
     await plane.aclose()
     assert recorder.requests[0].method == "POST"
-    assert result["id"] == "new-id"
+    assert result.id == "new-id"
+    assert result.priority == "custom"
 
 
 async def test_update_work_item_patches() -> None:

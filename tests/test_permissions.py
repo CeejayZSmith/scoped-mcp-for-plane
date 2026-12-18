@@ -77,8 +77,7 @@ def plane(monkeypatch: pytest.MonkeyPatch) -> Recorder:
 
         return PlaneClient(settings, api_key=api_key, transport=recorder.transport())
 
-    monkeypatch.setattr("app.services.reads.PlaneClient", factory)
-    monkeypatch.setattr("app.services.writes.PlaneClient", factory)
+    monkeypatch.setattr("app.services.upstream.PlaneClient", factory)
     return recorder
 
 

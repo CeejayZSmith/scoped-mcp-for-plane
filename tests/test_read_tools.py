@@ -14,6 +14,7 @@ import httpx2
 import pytest
 from conftest import LABEL_OPS, MODULE, OTHER_PROJECT, PROJECT, STATE_DONE, STATE_TODO, settings
 from mcp import Client
+from mcp.types import TextContent
 
 from app import auth
 from app.config import Settings, Token
@@ -68,7 +69,7 @@ def patched(monkeypatch: pytest.MonkeyPatch) -> Callable[[dict[tuple[str, str], 
 
             return PlaneClient(settings, api_key=api_key, transport=upstream.transport())
 
-        monkeypatch.setattr("app.services.reads.PlaneClient", client_factory)
+        monkeypatch.setattr("app.services.upstream.PlaneClient", client_factory)
         return upstream
 
     return install
@@ -157,7 +158,8 @@ async def test_list_projects_refuses_a_project_outside_the_allowlist(server: Gua
         reset(token)
     # The model reads the refusal; Plane is never asked.
     assert result.is_error
-    assert "allowlist" in (result.content[0].text or "")  # type: ignore[union-attr]
+    assert isinstance(result.content[0], TextContent)
+    assert "allowlist" in result.content[0].text
     assert upstream.requests == []
 
 
@@ -399,6 +401,7 @@ async def test_get_work_item_with_no_module_reports_an_empty_list(server: Guarde
         {"actor": {"id": "user-1"}},
         {"actor": "user-1", "created_by": "other-user"},
         {"created_by": "user-1"},
+        {"actor": {"id": ""}, "created_by": "user-1"},
     ],
 )
 async def test_list_comments(server: GuardedServer, patched: Any, author: dict[str, Any]) -> None:
@@ -406,7 +409,7 @@ async def test_list_comments(server: GuardedServer, patched: Any, author: dict[s
     patched(
         {
             ("GET", f"/api/v1/workspaces/demo/projects/{PROJECT}/issues/{issue}/comments/"): page(
-                [{"id": "c1", "comment_html": "<p>hi</p>", **author}]
+                [{"id": "c1", "comment_html": "<p>hi</p>", **author}, {}]
             )
         }
     )
@@ -417,7 +420,10 @@ async def test_list_comments(server: GuardedServer, patched: Any, author: dict[s
     finally:
         reset(token)
     assert result.structured_content is not None
-    assert result.structured_content["result"][0]["actor_id"] == "user-1"
+    assert result.structured_content["result"] == [
+        {"id": "c1", "comment_html": "<p>hi</p>", "created_at": None, "actor_id": "user-1"},
+        {"id": None, "comment_html": "", "created_at": None, "actor_id": None},
+    ]
 
 
 async def test_observers_see_only_the_readers(server: GuardedServer) -> None:

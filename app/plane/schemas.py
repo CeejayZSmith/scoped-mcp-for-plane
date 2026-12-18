@@ -10,7 +10,7 @@ expanded, and as ids otherwise, so both are tolerated.
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
@@ -115,10 +115,6 @@ class WorkItem(PlaneModel):
         return self.state
 
     @property
-    def state_group(self) -> str | None:
-        return self.state.group if isinstance(self.state, StateRef) else None
-
-    @property
     def label_ids(self) -> list[str]:
         return [label.id if isinstance(label, LabelRef) else label for label in self.labels]
 
@@ -126,19 +122,9 @@ class WorkItem(PlaneModel):
     def assignee_ids(self) -> list[str]:
         return [member.id if isinstance(member, MemberRef) else member for member in self.assignees]
 
-    @property
-    def module_ids(self) -> list[str]:
-        return [module.id for module in self.modules]
-
-    def with_modules(self, modules: list[dict[str, str]]) -> WorkItem:
-        """A copy of this item with its module membership set.
-
-        `model_copy(update=...)` skips validation, so the modules are round-tripped
-        through validation to become `ModuleRef`s.
-        """
-        data = self.model_dump()
-        data["modules"] = modules
-        return WorkItem.model_validate(data)
+    def with_modules(self, modules: list[ModuleRef]) -> WorkItem:
+        """Attach validated module references without revalidating the item."""
+        return self.model_copy(update={"modules": modules})
 
 
 class Comment(PlaneModel):
@@ -147,12 +133,12 @@ class Comment(PlaneModel):
     comment_stripped: str | None = None
     created_at: str | None = None
     updated_at: str | None = None
-    actor: Any | None = None
+    actor: object = None
     # Plane reports the author as a nested `actor` or as an id.
     created_by: str | None = None
 
 
-def _state_fields(state_id: str | None) -> dict[str, Any]:
+def _state_fields(state_id: str | None) -> dict[str, str]:
     """Send both state field spellings in one write.
 
     CE v1.5.1 applies `state` and ignores a PATCH with only `state_id`.
@@ -182,8 +168,8 @@ class CreateWorkItem(BaseModel):
     assignees: list[ResourceId] | None = None
     priority: Priority | None = None
 
-    def payload(self) -> dict[str, Any]:
-        body = self.model_dump(exclude_none=True, exclude={"state_id"})
+    def payload(self) -> dict[str, object]:
+        body: dict[str, object] = self.model_dump(exclude_none=True, exclude={"state_id"})
         body.update(_state_fields(self.state_id))
         return body
 
@@ -203,8 +189,8 @@ class UpdateWorkItem(BaseModel):
     assignees: list[ResourceId] | None = None
     priority: Priority | None = None
 
-    def payload(self) -> dict[str, Any]:
-        body = self.model_dump(exclude_none=True, exclude={"state_id"})
+    def payload(self) -> dict[str, object]:
+        body: dict[str, object] = self.model_dump(exclude_none=True, exclude={"state_id"})
         body.update(_state_fields(self.state_id))
         return body
 

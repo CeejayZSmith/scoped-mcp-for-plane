@@ -15,6 +15,7 @@ import httpx2
 import pytest
 from conftest import ISSUE, LABEL_OPS, MEMBER, MODULE, OTHER_PROJECT, PROJECT, STATE_DONE, STATE_TODO, settings
 from mcp import Client
+from mcp.types import TextContent
 
 from app import auth
 from app.config import Settings, Token
@@ -37,6 +38,7 @@ class Upstream:
         # drive this so a module assignment can be read back.
         self.membership: dict[str, set[str]] = {}
         self.item = {"id": ISSUE, "name": "existing", "state": STATES[0], "labels": [], "assignees": []}
+        self.comment = {"id": "comment-1", "comment_html": "<p>ok</p>"}
         # Modules the project has; tests shrink/extend this.
         self.modules: list[dict[str, Any]] = [{"id": MODULE, "name": "Q4 Hardening"}]
         # When False, an add-to-module call answers success but changes nothing,
@@ -49,7 +51,7 @@ class Upstream:
         if path.endswith("/states/"):
             return httpx2.Response(200, json={"results": STATES, "next_page_results": False})
         if request.method == "POST" and path.endswith("/comments/"):
-            return httpx2.Response(201, json={"id": "comment-1", "comment_html": "<p>ok</p>"})
+            return httpx2.Response(201, json=self.comment)
         if path.endswith("/modules/"):
             return httpx2.Response(200, json={"results": self.modules, "next_page_results": False})
         if "/module-issues/" in path:
@@ -101,8 +103,7 @@ def upstream(monkeypatch: pytest.MonkeyPatch) -> Upstream:
 
         return PlaneClient(settings, api_key=api_key, transport=up.transport())
 
-    monkeypatch.setattr("app.services.reads.PlaneClient", client_factory)
-    monkeypatch.setattr("app.services.writes.PlaneClient", client_factory)
+    monkeypatch.setattr("app.services.upstream.PlaneClient", client_factory)
     return up
 
 
@@ -282,7 +283,14 @@ async def test_update_with_nothing_to_change_is_refused(server: GuardedServer, u
     assert wrote(upstream) == []
 
 
-async def test_create_comment_happy_path(server: GuardedServer, upstream: Upstream) -> None:
+@pytest.mark.parametrize(
+    ("reply_fields", "expected_html"),
+    [({"comment_html": "<p>ok</p>"}, "<p>ok</p>"), ({"comment_html": ""}, ""), ({}, "<p>done, evidence: logs</p>")],
+)
+async def test_create_comment_happy_path(
+    server: GuardedServer, upstream: Upstream, reply_fields: dict[str, str], expected_html: str
+) -> None:
+    upstream.comment = {"id": "comment-1", **reply_fields}
     result = await call(
         server,
         "maintainer",
@@ -290,8 +298,7 @@ async def test_create_comment_happy_path(server: GuardedServer, upstream: Upstre
         {"project_id": PROJECT, "issue_id": ISSUE, "comment_html": "<p>done, evidence: logs</p>"},
     )
     assert not result.is_error, result.content
-    assert result.structured_content is not None
-    assert result.structured_content["id"] == "comment-1"
+    assert result.structured_content == {"id": "comment-1", "comment_html": expected_html, "created_at": None}
 
 
 async def test_all_writers_are_marked_non_read_only(server: GuardedServer) -> None:
@@ -416,8 +423,7 @@ async def test_a_move_that_plane_ignores_is_an_error_not_a_success(
     def factory(settings: Settings, *, api_key: str, transport: Any = None) -> Any:
         return PlaneClient(settings, api_key=api_key, transport=httpx2.MockTransport(handler))
 
-    monkeypatch.setattr("app.services.reads.PlaneClient", factory)
-    monkeypatch.setattr("app.services.writes.PlaneClient", factory)
+    monkeypatch.setattr("app.services.upstream.PlaneClient", factory)
 
     result = await call(
         server, "maintainer", "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "state_id": STATE_TODO}
@@ -445,8 +451,7 @@ async def test_a_create_whose_state_did_not_stick_is_an_error(
     def factory(settings: Settings, *, api_key: str, transport: Any = None) -> Any:
         return PlaneClient(settings, api_key=api_key, transport=httpx2.MockTransport(handler))
 
-    monkeypatch.setattr("app.services.reads.PlaneClient", factory)
-    monkeypatch.setattr("app.services.writes.PlaneClient", factory)
+    monkeypatch.setattr("app.services.upstream.PlaneClient", factory)
 
     result = await call(
         server, "maintainer", "create_work_item", {"project_id": PROJECT, "name": "x", "state_id": STATE_TODO}
@@ -559,7 +564,8 @@ async def test_module_assignment_needs_its_own_permission(server: GuardedServer,
     finally:
         auth._current_token.reset(token)
     assert result.is_error
-    assert "work_item:update:module" in (result.content[0].text or "")  # type: ignore[union-attr]
+    assert isinstance(result.content[0], TextContent)
+    assert "work_item:update:module" in result.content[0].text
     assert wrote(upstream) == []
 
 
@@ -772,8 +778,7 @@ async def test_cleanup_of_a_partial_create_requires_delete_permission(
     def factory(settings: Settings, *, api_key: str, transport: Any = None) -> Any:
         return PlaneClient(settings, api_key=api_key, transport=httpx2.MockTransport(handler))
 
-    monkeypatch.setattr("app.services.reads.PlaneClient", factory)
-    monkeypatch.setattr("app.services.writes.PlaneClient", factory)
+    monkeypatch.setattr("app.services.upstream.PlaneClient", factory)
     result = await call(server, grant, "create_work_item", {"project_id": PROJECT, "name": "x", "module_id": MODULE})
     assert result.is_error
     assert created == [ISSUE]

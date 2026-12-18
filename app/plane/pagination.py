@@ -22,8 +22,7 @@ already seen, or a hard page cap is reached. Nothing here trusts a single field.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Mapping
-from typing import Any, Protocol
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 
 from app.plane.errors import PlaneResponseError
 
@@ -35,18 +34,22 @@ PER_PAGE_DEFAULT = 100
 # A runaway guard: no legitimate list in this server will exceed this.
 DEFAULT_MAX_PAGES = 100
 
+type QueryValue = str | int | float | bool | None
+type PageQuery = Mapping[str, QueryValue | Sequence[QueryValue]]
+type PageFetcher = Callable[[PageQuery], Awaitable[object]]
+
 
 class PaginationError(PlaneResponseError):
     """The upstream paginated envelope cannot be interpreted."""
 
 
-def _object_rows(rows: Any) -> list[dict[str, Any]]:
+def _object_rows(rows: object) -> list[dict[str, object]]:
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
         raise PaginationError(0, "unexpected list response: expected an array of objects")
     return rows
 
 
-def _flatten(grouped: Any) -> list[dict[str, Any]]:
+def _flatten(grouped: object) -> list[dict[str, object]]:
     """Turn `results` into a flat list of rows, tolerating grouped envelopes.
 
     Grouped shape (from Plane's own TypeScript types):
@@ -61,7 +64,7 @@ def _flatten(grouped: Any) -> list[dict[str, Any]]:
     if not isinstance(grouped, Mapping):
         raise PaginationError(0, "unexpected list response: expected an array or grouped results")
 
-    rows: list[dict[str, Any]] = []
+    rows: list[dict[str, object]] = []
     for bucket in grouped.values():
         if not isinstance(bucket, Mapping) or "results" not in bucket:
             raise PaginationError(0, "unexpected list response: invalid results group")
@@ -76,14 +79,14 @@ def _flatten(grouped: Any) -> list[dict[str, Any]]:
     return rows
 
 
-def page_rows(envelope: Mapping[str, Any]) -> list[dict[str, Any]]:
+def page_rows(envelope: Mapping[str, object]) -> list[dict[str, object]]:
     """Extract the rows from one page of a list response."""
     if "results" not in envelope:
         raise PaginationError(0, "unexpected list response: missing `results`")
     return _flatten(envelope["results"])
 
 
-def pages_to_fetch(envelope: Mapping[str, Any]) -> bool:
+def pages_to_fetch(envelope: Mapping[str, object]) -> bool:
     """Whether the envelope claims another page exists."""
     more = envelope.get("next_page_results", False)
     if not isinstance(more, bool):
@@ -94,16 +97,16 @@ def pages_to_fetch(envelope: Mapping[str, Any]) -> bool:
 async def iter_pages(
     fetch: PageFetcher,
     *,
-    params: Mapping[str, Any] | None = None,
+    params: PageQuery | None = None,
     per_page: int = PER_PAGE_DEFAULT,
     max_pages: int = DEFAULT_MAX_PAGES,
     deduplicate: bool = True,
-) -> AsyncIterator[list[dict[str, Any]]]:
+) -> AsyncIterator[list[dict[str, object]]]:
     """Yield each page's rows until the list is exhausted.
 
     `fetch` is called with the query parameters for one page and returns the
-    decoded envelope or array. It is passed in so that this module never imports the
-    HTTP client, and the loop can be tested without a network.
+    raw decoded payload, which may not be a valid envelope or array. It is
+    passed in so the loop can be tested without a network.
     A caller checking ID uniqueness can request all rows, including repeats,
     and continue past duplicate pages subject to the cursor and page limits.
     """
@@ -111,7 +114,7 @@ async def iter_pages(
         raise PaginationError(0, "per_page must be at least 1")
     per_page = min(per_page, PER_PAGE_MAX)
 
-    query: dict[str, Any] = {**(params or {}), "per_page": per_page}
+    query: PageQuery = {**(params or {}), "per_page": per_page}
     initial_cursor = query.get("cursor")
     seen_cursors = {initial_cursor} if isinstance(initial_cursor, str) else set()
     seen_ids: set[str] = set()
@@ -154,13 +157,3 @@ async def iter_pages(
     else:
         # Exhausted the page budget; treat it as a truncation, not a success.
         raise PaginationError(0, f"list exceeded {max_pages} pages and was truncated")
-
-
-class PageFetcher(Protocol):
-    """Callable that returns one page of a list endpoint.
-
-    Declared as a protocol so both the real client and test doubles satisfy it
-    structurally.
-    """
-
-    async def __call__(self, params: Mapping[str, Any]) -> object: ...

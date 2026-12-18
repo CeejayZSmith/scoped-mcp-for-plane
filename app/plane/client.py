@@ -17,7 +17,7 @@ import logging
 from collections.abc import AsyncIterator, Mapping, Set
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from typing import Any, overload
+from typing import overload
 
 import httpx2
 from pydantic import ValidationError
@@ -36,7 +36,7 @@ from app.plane.errors import (
     PlaneWriteUnconfirmed,
     WriteVerificationFailed,
 )
-from app.plane.pagination import PER_PAGE_DEFAULT, PageFetcher, iter_pages
+from app.plane.pagination import PageFetcher, PageQuery, iter_pages
 from app.plane.schemas import Comment, Module, PlaneModel, WorkItem
 
 logger = logging.getLogger(__name__)
@@ -143,12 +143,26 @@ class PlaneClient:
         return f"{self._settings.api_prefix}{path}"
 
     @overload
-    async def _request(
-        self, method: str, path: str, *, response_model: type[PlaneModel], **kwargs: Any
-    ) -> dict[str, Any]: ...
+    async def _request[ModelT: PlaneModel](
+        self,
+        method: str,
+        path: str,
+        *,
+        response_model: type[ModelT],
+        params: PageQuery | None = None,
+        json: Mapping[str, object] | None = None,
+    ) -> ModelT: ...
 
     @overload
-    async def _request(self, method: str, path: str, *, allow_empty: bool = False, **kwargs: Any) -> object: ...
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        allow_empty: bool = False,
+        params: PageQuery | None = None,
+        json: Mapping[str, object] | None = None,
+    ) -> object: ...
 
     async def _request(
         self,
@@ -157,14 +171,16 @@ class PlaneClient:
         *,
         response_model: type[PlaneModel] | None = None,
         allow_empty: bool = False,
-        **kwargs: Any,
-    ) -> Any:
+        params: PageQuery | None = None,
+        json: Mapping[str, object] | None = None,
+    ) -> object:
         read_only = method == "GET"
         retries = self._settings.request_retries if read_only else 0
         wait_remaining = _RETRY_WAIT_BUDGET
-        for attempt in range(1, retries + 2):
+        attempt = 1
+        while True:
             try:
-                response = await self._http.request(method, self._url(path), **kwargs)
+                response = await self._http.request(method, self._url(path), params=params, json=json)
             except httpx2.RequestError as exc:
                 if not read_only and not isinstance(exc, _BEFORE_SEND):
                     raise PlaneWriteUnconfirmed(0, "The HTTP request ended without a usable response") from None
@@ -186,27 +202,25 @@ class PlaneClient:
             logger.warning("plane request failed (status %d); retrying in %.1fs", error.status_code, delay)
             await asyncio.sleep(delay)
             wait_remaining -= delay
-        raise AssertionError("request loop must return or raise")
+            attempt += 1
 
     # --- list endpoints ----------------------------------------------------
 
     def _fetcher(self, path: str) -> PageFetcher:
-        async def fetch(params: Mapping[str, Any]) -> object:
-            return await self._request("GET", path, params=dict(params))
+        async def fetch(params: PageQuery) -> object:
+            return await self._request("GET", path, params=params)
 
         return fetch
 
     async def list_all(
-        self, path: str, *, params: Mapping[str, Any] | None = None, deduplicate: bool = True
-    ) -> list[dict[str, Any]]:
-        rows: list[dict[str, Any]] = []
-        async for page in iter_pages(
-            self._fetcher(path), params=params, per_page=PER_PAGE_DEFAULT, deduplicate=deduplicate
-        ):
+        self, path: str, *, params: PageQuery | None = None, deduplicate: bool = True
+    ) -> list[dict[str, object]]:
+        rows: list[dict[str, object]] = []
+        async for page in iter_pages(self._fetcher(path), params=params, deduplicate=deduplicate):
             rows.extend(page)
         return rows
 
-    async def list_projects(self) -> list[dict[str, Any]]:
+    async def list_projects(self) -> list[dict[str, object]]:
         return await self.list_all(PROJECTS)
 
     async def check_connection(self) -> None:
@@ -215,33 +229,31 @@ class PlaneClient:
         if not isinstance(data, dict) or not isinstance(data.get("results"), list):
             raise PlaneResponseError(200, "unexpected projects response: expected a paginated collection")
 
-    async def list_modules(self, project_id: str) -> list[dict[str, Any]]:
+    async def list_modules(self, project_id: str) -> list[Module]:
         rows = await self.list_all(MODULES.format(project_id=project_id))
         try:
-            for row in rows:
-                Module.model_validate(row)
+            return [Module.model_validate(row) for row in rows]
         except ValidationError:
             raise PlaneResponseError(0, "unexpected module payload") from None
-        return rows
 
-    async def list_states(self, project_id: str, *, deduplicate: bool = True) -> list[dict[str, Any]]:
+    async def list_states(self, project_id: str, *, deduplicate: bool = True) -> list[dict[str, object]]:
         return await self.list_all(STATES.format(project_id=project_id), deduplicate=deduplicate)
 
-    async def list_labels(self, project_id: str) -> list[dict[str, Any]]:
+    async def list_labels(self, project_id: str) -> list[dict[str, object]]:
         return await self.list_all(LABELS.format(project_id=project_id))
 
-    async def list_members(self, project_id: str) -> list[dict[str, Any]]:
+    async def list_members(self, project_id: str) -> list[dict[str, object]]:
         return await self.list_all(PROJECT_MEMBERS.format(project_id=project_id))
 
-    async def list_work_items(self, project_id: str) -> list[dict[str, Any]]:
+    async def list_work_items(self, project_id: str) -> list[dict[str, object]]:
         return [row async for row in self.iter_work_items(project_id)]
 
-    async def iter_work_items(self, project_id: str) -> AsyncIterator[dict[str, Any]]:
+    async def iter_work_items(self, project_id: str) -> AsyncIterator[dict[str, object]]:
         async for page in iter_pages(self._fetcher(WORK_ITEMS.format(project_id=project_id))):
             for row in page:
                 yield row
 
-    async def list_archived_work_items(self, project_id: str) -> list[dict[str, Any]]:
+    async def list_archived_work_items(self, project_id: str) -> list[dict[str, object]]:
         try:
             return await self.list_all(ARCHIVED_WORK_ITEMS.format(project_id=project_id))
         except PlaneUpstreamError as exc:
@@ -249,24 +261,24 @@ class PlaneClient:
                 raise ArchiveUnavailable(exc.status_code, "list archived work items") from exc
             raise
 
-    async def list_comments(self, project_id: str, issue_id: str) -> list[dict[str, Any]]:
+    async def list_comments(self, project_id: str, issue_id: str) -> list[dict[str, object]]:
         return await self.list_all(COMMENTS.format(project_id=project_id, issue_id=issue_id))
 
     # --- single resources --------------------------------------------------
 
-    async def get_work_item(self, project_id: str, issue_id: str) -> dict[str, Any]:
+    async def get_work_item(self, project_id: str, issue_id: str) -> WorkItem:
         return await self._request(
             "GET", WORK_ITEM.format(project_id=project_id, issue_id=issue_id), response_model=WorkItem
         )
 
     # --- writes --------------------------------------------------------------
 
-    async def create_work_item(self, project_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+    async def create_work_item(self, project_id: str, body: Mapping[str, object]) -> WorkItem:
         return await self._request(
             "POST", WORK_ITEMS.format(project_id=project_id), response_model=WorkItem, json=dict(body)
         )
 
-    async def update_work_item(self, project_id: str, issue_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+    async def update_work_item(self, project_id: str, issue_id: str, body: Mapping[str, object]) -> WorkItem:
         return await self._request(
             "PATCH",
             WORK_ITEM.format(project_id=project_id, issue_id=issue_id),
@@ -274,7 +286,7 @@ class PlaneClient:
             json=dict(body),
         )
 
-    async def create_comment(self, project_id: str, issue_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+    async def create_comment(self, project_id: str, issue_id: str, body: Mapping[str, object]) -> Comment:
         return await self._request(
             "POST",
             COMMENTS.format(project_id=project_id, issue_id=issue_id),
@@ -282,13 +294,13 @@ class PlaneClient:
             json=dict(body),
         )
 
-    async def archive_work_item(self, project_id: str, issue_id: str) -> dict[str, Any]:
+    async def archive_work_item(self, project_id: str, issue_id: str) -> WorkItem:
         return await self._change_archive("POST", project_id, issue_id, "archive this work item")
 
-    async def restore_archived_work_item(self, project_id: str, issue_id: str) -> dict[str, Any]:
+    async def restore_archived_work_item(self, project_id: str, issue_id: str) -> WorkItem:
         return await self._change_archive("DELETE", project_id, issue_id, "restore this work item")
 
-    async def _change_archive(self, method: str, project_id: str, issue_id: str, operation: str) -> dict[str, Any]:
+    async def _change_archive(self, method: str, project_id: str, issue_id: str, operation: str) -> WorkItem:
         path = ARCHIVE.format(project_id=project_id, issue_id=issue_id)
         try:
             await self._request(method, path, allow_empty=True)
@@ -303,16 +315,16 @@ class PlaneClient:
             raise
         context = f"Plane accepted the request to {operation} ({issue_id})"
         try:
-            row = await self.get_work_item(project_id, issue_id)
+            item = await self.get_work_item(project_id, issue_id)
         except PlaneUpstreamError as exc:
             raise WriteVerificationFailed(
                 f"{context}, but verification failed: {exc}. Check Plane before retrying."
             ) from exc
-        archived_at = row.get("archived_at")
+        archived_at = item.archived_at
         if (
-            row["id"] != issue_id
-            or "archived_at" not in row
-            or (isinstance(archived_at, str) and not archived_at.strip())
+            item.id != issue_id
+            or "archived_at" not in item.model_fields_set
+            or (archived_at is not None and not archived_at.strip())
         ):
             raise WriteVerificationFailed(
                 f"{context}, but read-back did not establish its archive status. Check Plane before retrying."
@@ -321,18 +333,20 @@ class PlaneClient:
         if is_archived != (method == "POST"):
             status = "archived" if is_archived else "active"
             raise ArchiveNotApplied(f"{context}, but read-back confirms it is still {status}.")
-        return row
+        return item
 
     # --- module membership ---------------------------------------------------
 
-    async def get_module(self, project_id: str, module_id: str) -> dict[str, Any]:
+    async def get_module(self, project_id: str, module_id: str) -> Module:
         path = MODULES.format(project_id=project_id) + f"{module_id}/"
         module = await self._request("GET", path, response_model=Module)
-        if module["id"] != module_id:
+        if module.id != module_id:
             raise PlaneResponseError(0, "unexpected module payload: ID does not match the request")
         return module
 
-    async def _iter_module_members(self, project_id: str, module_id: str) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+    async def _iter_module_members(
+        self, project_id: str, module_id: str
+    ) -> AsyncIterator[tuple[str, dict[str, object]]]:
         """Deduplicate issue IDs even when distinct relation IDs refer to the same issue."""
         path = MODULE_ISSUES.format(project_id=project_id, module_id=module_id)
         seen: set[str] = set()
@@ -343,16 +357,15 @@ class PlaneClient:
                     seen.add(issue_id)
                     yield issue_id, row
 
-    async def iter_module_work_items(self, project_id: str, module_id: str) -> AsyncIterator[dict[str, Any]]:
+    async def iter_module_work_items(self, project_id: str, module_id: str) -> AsyncIterator[WorkItem]:
         async for issue_id, row in self._iter_module_members(project_id, module_id):
             if "issue" in row:
-                row = await self.get_work_item(project_id, issue_id)
-                if row["id"] != issue_id:
+                item = await self.get_work_item(project_id, issue_id)
+                if item.id != issue_id:
                     raise PlaneResponseError(0, "unexpected work item payload: ID does not match the request")
-            yield row
-
-    async def list_module_work_items(self, project_id: str, module_id: str) -> list[dict[str, Any]]:
-        return [row async for row in self.iter_module_work_items(project_id, module_id)]
+            else:
+                item = WorkItem.model_validate(row)
+            yield item
 
     async def list_module_work_item_ids(
         self, project_id: str, module_id: str, *, wanted: Set[str] | None = None
@@ -398,31 +411,29 @@ def _decode_response(
     *,
     allow_empty: bool,
     read_only: bool,
-) -> Any:
+) -> object:
     if response.status_code == 204 or not response.content:
         if allow_empty:
             return None
         reason = "expected a JSON response but received an empty body"
     else:
         try:
-            data = response.json()
+            data: object = response.json()
         except (ValueError, RecursionError):
             reason = "received malformed JSON"
         else:
             if model is None:
                 return data
             try:
-                model.model_validate(data)
+                return model.model_validate(data)
             except ValidationError:
                 reason = "received an unexpected JSON payload"
-            else:
-                return data
     if read_only:
         raise PlaneResponseError(response.status_code, reason)
     raise PlaneWriteUnconfirmed(response.status_code, reason)
 
 
-def _module_work_item_id(row: Mapping[str, Any]) -> str:
+def _module_work_item_id(row: Mapping[str, object]) -> str:
     # A relation row carries `issue` (ID or object); a work-item row uses `id`.
     issue = row.get("issue", row.get("id"))
     if isinstance(issue, dict):

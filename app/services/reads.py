@@ -8,7 +8,7 @@ server-side filter would be a correctness trap (NOTES.md F5).
 
 from __future__ import annotations
 
-from typing import Any, get_args
+from typing import get_args
 
 from pydantic import ValidationError
 
@@ -16,11 +16,8 @@ from app.config import Settings, Token
 from app.permissions import check_state_change
 from app.plane.client import PlaneClient
 from app.plane.errors import PermissionDenied, PlaneUpstreamError, StateNotFound
-from app.plane.schemas import LabelRef, MemberRef, Module, Project, StateGroup, StateRef, WorkItem
-
-
-def _client(settings: Settings, token: Token) -> PlaneClient:
-    return PlaneClient(settings, api_key=settings.upstream_for(token).plane_key.get_secret_value())
+from app.plane.schemas import LabelRef, MemberRef, Module, ModuleRef, Project, StateGroup, StateRef, WorkItem
+from app.services.upstream import client_for_token
 
 
 async def list_projects(settings: Settings, token: Token) -> list[Project]:
@@ -30,7 +27,7 @@ async def list_projects(settings: Settings, token: Token) -> list[Project]:
     see; otherwise the list is narrowed to the token's own allowlist.
     """
     settings.check_tool(token, "list_projects")
-    async with _client(settings, token) as plane:
+    async with client_for_token(settings, token) as plane:
         rows = await plane.list_projects()
     projects = [Project.model_validate(row) for row in rows]
     if token.allows_any_project:
@@ -42,9 +39,8 @@ async def list_projects(settings: Settings, token: Token) -> list[Project]:
 
 async def list_modules(settings: Settings, token: Token, project_id: str) -> list[Module]:
     settings.check_tool(token, "list_modules", project_id)
-    async with _client(settings, token) as plane:
-        rows = await plane.list_modules(project_id)
-    return [Module.model_validate(row) for row in rows]
+    async with client_for_token(settings, token) as plane:
+        return await plane.list_modules(project_id)
 
 
 async def list_states(settings: Settings, token: Token, project_id: str) -> list[StateRef]:
@@ -56,14 +52,14 @@ async def _project_states(
     settings: Settings, token: Token, project_id: str, *, deduplicate: bool = True
 ) -> list[StateRef]:
     """Internal state checks need no permission to expose the state catalogue."""
-    async with _client(settings, token) as plane:
+    async with client_for_token(settings, token) as plane:
         rows = await plane.list_states(project_id, deduplicate=deduplicate)
     return [StateRef.model_validate(row) for row in rows]
 
 
 async def list_labels(settings: Settings, token: Token, project_id: str) -> list[LabelRef]:
     settings.check_tool(token, "list_labels", project_id)
-    async with _client(settings, token) as plane:
+    async with client_for_token(settings, token) as plane:
         rows = await plane.list_labels(project_id)
     return [LabelRef.model_validate(row) for row in rows]
 
@@ -71,7 +67,7 @@ async def list_labels(settings: Settings, token: Token, project_id: str) -> list
 async def list_members(settings: Settings, token: Token, project_id: str) -> list[MemberRef]:
     """Project members, which is the set of valid assignees."""
     settings.check_tool(token, "list_members", project_id)
-    async with _client(settings, token) as plane:
+    async with client_for_token(settings, token) as plane:
         rows = await plane.list_members(project_id)
     return [MemberRef.model_validate(row) for row in rows]
 
@@ -79,7 +75,7 @@ async def list_members(settings: Settings, token: Token, project_id: str) -> lis
 async def list_archived(settings: Settings, token: Token, project_id: str) -> list[WorkItem]:
     """Archived work items where the deployment exposes the archive route."""
     settings.check_tool(token, "list_archived_work_items", project_id)
-    async with _client(settings, token) as plane:
+    async with client_for_token(settings, token) as plane:
         rows = await plane.list_archived_work_items(project_id)
     return [WorkItem.model_validate(row) for row in rows]
 
@@ -107,14 +103,13 @@ async def list_work_items(
     if limit == 0:
         return []
     items = []
-    async with _client(settings, token) as plane:
+    async with client_for_token(settings, token) as plane:
         if module_id is not None:
-            rows = plane.iter_module_work_items(project_id, module_id)
+            candidates = plane.iter_module_work_items(project_id, module_id)
         else:
-            rows = plane.iter_work_items(project_id)
+            candidates = (WorkItem.model_validate(row) async for row in plane.iter_work_items(project_id))
 
-        async for row in rows:
-            item = WorkItem.model_validate(row)
+        async for item in candidates:
             if state_id is not None and item.state_id != state_id:
                 continue
             if label_id is not None and label_id not in item.label_ids:
@@ -128,8 +123,8 @@ async def list_work_items(
         if module_id is not None:
             # The module's own list is the authoritative membership, so the
             # module is known without probing every other module.
-            name = await _module_name(plane, project_id, module_id)
-            return [item.with_modules([{"id": module_id, "name": name}]) for item in items]
+            module = ModuleRef(id=module_id, name=await _module_name(plane, project_id, module_id))
+            return [item.with_modules([module]) for item in items]
         membership = await module_membership(plane, project_id, wanted={item.id for item in items})
         return [item.with_modules(membership.get(item.id, [])) for item in items]
 
@@ -141,42 +136,41 @@ async def _module_name(plane: PlaneClient, project_id: str, module_id: str) -> s
         if exc.status_code not in (404, 405):
             raise
     else:
-        return str(module.get("name", ""))
+        return module.name
 
     for module in await plane.list_modules(project_id):
-        if module["id"] == module_id:
-            return str(module.get("name", ""))
+        if module.id == module_id:
+            return module.name
     return ""
 
 
 async def module_membership(
     plane: PlaneClient, project_id: str, *, wanted: set[str] | None = None
-) -> dict[str, list[dict[str, str]]]:
+) -> dict[str, list[ModuleRef]]:
     """Work item ID → modules, optionally restricted to the requested items.
 
     Plane does not return a work item's modules on the issue. Membership lives
     in each module's own relation, so it is read there (NOTES.md F10).
     """
-    by_item: dict[str, list[dict[str, str]]] = {}
+    by_item: dict[str, list[ModuleRef]] = {}
     for module in await plane.list_modules(project_id):
-        ref = {"id": module["id"], "name": str(module.get("name", ""))}
-        for issue_id in await plane.list_module_work_item_ids(project_id, module["id"], wanted=wanted):
+        ref = ModuleRef(id=module.id, name=module.name)
+        for issue_id in await plane.list_module_work_item_ids(project_id, module.id, wanted=wanted):
             by_item.setdefault(issue_id, []).append(ref)
     return by_item
 
 
 async def get_work_item(settings: Settings, token: Token, project_id: str, issue_id: str) -> WorkItem:
     settings.check_tool(token, "get_work_item", project_id)
-    async with _client(settings, token) as plane:
-        row = await plane.get_work_item(project_id, issue_id)
-        item = WorkItem.model_validate(row)
+    async with client_for_token(settings, token) as plane:
+        item = await plane.get_work_item(project_id, issue_id)
         membership = await module_membership(plane, project_id, wanted={issue_id})
     return item.with_modules(membership.get(issue_id, []))
 
 
-async def list_comments(settings: Settings, token: Token, project_id: str, issue_id: str) -> list[dict[str, Any]]:
+async def list_comments(settings: Settings, token: Token, project_id: str, issue_id: str) -> list[dict[str, object]]:
     settings.check_tool(token, "list_comments", project_id)
-    async with _client(settings, token) as plane:
+    async with client_for_token(settings, token) as plane:
         return await plane.list_comments(project_id, issue_id)
 
 

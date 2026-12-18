@@ -64,8 +64,7 @@ def upstream(monkeypatch: pytest.MonkeyPatch) -> Upstream:
 
         return PlaneClient(settings, api_key=api_key, transport=up.transport())
 
-    monkeypatch.setattr("app.services.reads.PlaneClient", factory)
-    monkeypatch.setattr("app.services.writes.PlaneClient", factory)
+    monkeypatch.setattr("app.services.upstream.PlaneClient", factory)
     return up
 
 
@@ -115,7 +114,7 @@ async def test_a_delete_that_does_not_stick_is_an_error(
     def factory(settings: Settings, *, api_key: str, transport: Any = None) -> Any:
         return PlaneClient(settings, api_key=api_key, transport=httpx2.MockTransport(handler))
 
-    monkeypatch.setattr("app.services.writes.PlaneClient", factory)
+    monkeypatch.setattr("app.services.upstream.PlaneClient", factory)
 
     result = await call_as(server, "maintainer", "delete_work_item", {"project_id": PROJECT, "issue_id": ISSUE})
     assert result.is_error
@@ -212,7 +211,7 @@ async def test_archive_preserves_a_workflow_validation_error(
     def factory(settings: Settings, *, api_key: str, transport: Any = None) -> Any:
         return PlaneClient(settings, api_key=api_key, transport=httpx2.MockTransport(handler))
 
-    monkeypatch.setattr("app.services.writes.PlaneClient", factory)
+    monkeypatch.setattr("app.services.upstream.PlaneClient", factory)
 
     result = await call_as(server, "maintainer", "archive_work_item", {"project_id": PROJECT, "issue_id": ISSUE})
     assert result.is_error
@@ -243,8 +242,7 @@ async def test_missing_archive_capability_has_no_fallback(
     def factory(settings: Settings, *, api_key: str) -> PlaneClient:
         return PlaneClient(settings, api_key=api_key, transport=httpx2.MockTransport(handler))
 
-    monkeypatch.setattr("app.services.reads.PlaneClient", factory)
-    monkeypatch.setattr("app.services.writes.PlaneClient", factory)
+    monkeypatch.setattr("app.services.upstream.PlaneClient", factory)
     args = {"project_id": PROJECT}
     if method != "GET":
         args["issue_id"] = ISSUE

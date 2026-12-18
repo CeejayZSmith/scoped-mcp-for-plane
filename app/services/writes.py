@@ -14,7 +14,6 @@ from __future__ import annotations
 
 from asyncio import Lock
 from contextlib import nullcontext
-from typing import Any
 from weakref import WeakValueDictionary
 
 from app.config import Settings, Token
@@ -31,8 +30,9 @@ from app.plane.errors import (
     WorkItemFieldsNotApplied,
     WriteVerificationFailed,
 )
-from app.plane.schemas import CreateComment, CreateWorkItem, UpdateWorkItem, WorkItem
+from app.plane.schemas import Comment, CreateComment, CreateWorkItem, ModuleRef, UpdateWorkItem, WorkItem
 from app.services import reads
+from app.services.upstream import client_for_token
 
 # Two moves through this process must not remove one another's destinations.
 # Keep a lock only while a caller holds or awaits it.
@@ -53,10 +53,6 @@ def _check_fields(token: Token, body: CreateWorkItem | UpdateWorkItem, module_id
     )
 
 
-def _client(settings: Settings, token: Token) -> PlaneClient:
-    return PlaneClient(settings, api_key=settings.upstream_for(token).plane_key.get_secret_value())
-
-
 async def create_work_item(
     settings: Settings,
     token: Token,
@@ -70,12 +66,12 @@ async def create_work_item(
     if body.state_id is not None:
         # Raises StateNotInAllowlist / StateNotFound before anything is sent.
         await reads.require_settable_state(settings, token, project_id, body.state_id)
-    async with _client(settings, token) as plane:
+    async with client_for_token(settings, token) as plane:
         if module_id is not None:
             # Prove the module exists *before* creating, so a typo cannot leave
             # an orphan work item behind (NOTES.md F10).
             await _require_module_exists(plane, project_id, module_id)
-        item = WorkItem.model_validate(await plane.create_work_item(project_id, body.payload()))
+        item = await plane.create_work_item(project_id, body.payload())
         context = f"Work item {item.id} was created."
         if module_id is not None or any(value is not None for value in (body.state_id, body.labels, body.assignees)):
             item = await _read_written_item(plane, project_id, item.id, context)
@@ -111,7 +107,7 @@ async def update_work_item(
     if not payload and module_id is None:
         raise NothingToUpdate("nothing to update: supply at least one field")
     move_lock = _move_locks.setdefault((project_id, issue_id), Lock()) if module_id is not None else nullcontext()
-    async with move_lock, _client(settings, token) as plane:
+    async with move_lock, client_for_token(settings, token) as plane:
         if module_id is not None:
             await _require_module_exists(plane, project_id, module_id)
         if payload:
@@ -124,7 +120,7 @@ async def update_work_item(
             context = _confirm_fields(item, body, context)
             modules = await _read_membership(plane, project_id, issue_id, context)
         else:
-            item = WorkItem.model_validate(await plane.get_work_item(project_id, issue_id))
+            item = await plane.get_work_item(project_id, issue_id)
             context = f"Work item {issue_id}."
             modules = await _membership(plane, project_id, issue_id)
         if module_id is not None:
@@ -134,14 +130,14 @@ async def update_work_item(
 
 async def _read_written_item(plane: PlaneClient, project_id: str, issue_id: str, context: str) -> WorkItem:
     try:
-        row = await plane.get_work_item(project_id, issue_id)
+        item = await plane.get_work_item(project_id, issue_id)
     except PlaneError as exc:
         raise WriteVerificationFailed(
             f"{context} Item verification failed: {exc}. Check Plane before retrying."
         ) from exc
-    if row["id"] != issue_id:
+    if item.id != issue_id:
         raise WriteVerificationFailed(f"{context} Read-back returned a different item. Check Plane before retrying.")
-    return WorkItem.model_validate(row)
+    return item
 
 
 def _confirm_fields(item: WorkItem, body: CreateWorkItem | UpdateWorkItem, context: str) -> str:
@@ -185,7 +181,7 @@ def _confirm_fields(item: WorkItem, body: CreateWorkItem | UpdateWorkItem, conte
 async def _require_module_exists(plane: PlaneClient, project_id: str, module_id: str) -> None:
     """Refuse a module id the project does not have, before any write."""
     for module in await plane.list_modules(project_id):
-        if module["id"] == module_id:
+        if module.id == module_id:
             return
     raise ModuleNotFound(f"no module {module_id!r} on project {project_id!r}")
 
@@ -201,15 +197,13 @@ async def _recover_create(plane: PlaneClient, token: Token, project_id: str, iss
     return "Cleanup confirmed: the item is no longer readable."
 
 
-async def _membership(plane: PlaneClient, project_id: str, issue_id: str) -> dict[str, dict[str, str]]:
+async def _membership(plane: PlaneClient, project_id: str, issue_id: str) -> dict[str, ModuleRef]:
     membership = await reads.module_membership(plane, project_id)
     # Pagination can repeat relation rows. Only one mutation is needed per module.
-    return {module["id"]: module for module in membership.get(issue_id, [])}
+    return {module.id: module for module in membership.get(issue_id, [])}
 
 
-async def _read_membership(
-    plane: PlaneClient, project_id: str, issue_id: str, context: str
-) -> dict[str, dict[str, str]]:
+async def _read_membership(plane: PlaneClient, project_id: str, issue_id: str, context: str) -> dict[str, ModuleRef]:
     try:
         return await _membership(plane, project_id, issue_id)
     except PlaneError as exc:
@@ -222,10 +216,10 @@ async def _move_module(
     plane: PlaneClient,
     project_id: str,
     issue_id: str,
-    modules: dict[str, dict[str, str]],
+    modules: dict[str, ModuleRef],
     target: str,
     context: str,
-) -> dict[str, dict[str, str]]:
+) -> dict[str, ModuleRef]:
     obsolete = modules.keys() - {target}
     if target not in modules:
         before = f"{context} Last confirmed modules: {sorted(modules)!r}. No removals attempted."
@@ -269,31 +263,29 @@ async def _move_module(
     return modules
 
 
-def _require_module_applied(modules: dict[str, dict[str, str]], requested: str, context: str) -> None:
+def _require_module_applied(modules: dict[str, ModuleRef], requested: str, context: str) -> None:
     if modules.keys() != {requested}:
         raise ModuleNotApplied(f"{context} Stored modules: {sorted(modules)!r}; requested: {[requested]!r}.")
 
 
 async def create_comment(
     settings: Settings, token: Token, project_id: str, issue_id: str, body: CreateComment
-) -> dict[str, Any]:
+) -> Comment:
     settings.check_tool(token, "create_comment", project_id)
-    async with _client(settings, token) as plane:
+    async with client_for_token(settings, token) as plane:
         return await plane.create_comment(project_id, issue_id, body.model_dump())
 
 
 async def archive_work_item(settings: Settings, token: Token, project_id: str, issue_id: str) -> WorkItem:
     settings.check_tool(token, "archive_work_item", project_id)
-    async with _client(settings, token) as plane:
-        row = await plane.archive_work_item(project_id, issue_id)
-    return WorkItem.model_validate(row)
+    async with client_for_token(settings, token) as plane:
+        return await plane.archive_work_item(project_id, issue_id)
 
 
 async def restore_archived_work_item(settings: Settings, token: Token, project_id: str, issue_id: str) -> WorkItem:
     settings.check_tool(token, "restore_archived_work_item", project_id)
-    async with _client(settings, token) as plane:
-        row = await plane.restore_archived_work_item(project_id, issue_id)
-    return WorkItem.model_validate(row)
+    async with client_for_token(settings, token) as plane:
+        return await plane.restore_archived_work_item(project_id, issue_id)
 
 
 async def delete_work_item(settings: Settings, token: Token, project_id: str, issue_id: str) -> None:
@@ -305,7 +297,7 @@ async def delete_work_item(settings: Settings, token: Token, project_id: str, is
     rule the state write follows (NOTES.md F7, F8).
     """
     settings.check_tool(token, "delete_work_item", project_id)
-    async with _client(settings, token) as plane:
+    async with client_for_token(settings, token) as plane:
         await _delete_and_confirm(plane, project_id, issue_id)
 
 

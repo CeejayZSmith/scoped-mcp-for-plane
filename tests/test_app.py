@@ -12,11 +12,12 @@ import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 
+import httpx2
 import pytest
-from conftest import OWUI_TOKEN, PROJECT, settings
+from conftest import ISSUE, OWUI_TOKEN, PROJECT, settings, token_entry, upstream
 from mcp import Client
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import ToolAnnotations
+from mcp.types import TextContent, ToolAnnotations
 from mcp_http import initialize, rpc, tool_names
 from starlette.testclient import TestClient
 
@@ -24,6 +25,7 @@ from app import auth
 from app.config import Settings, Token
 from app.main import build_mcp_app, create_app
 from app.mcp.server import GuardedServer, current_user
+from app.plane.client import PlaneClient
 
 AGENT_TOKEN = "tok_agent_" + "b" * 40
 
@@ -182,7 +184,8 @@ async def test_in_memory_client_reaches_the_guarded_server() -> None:
     finally:
         auth._current_token.reset(reset)
     assert set(names) == {"list_projects", "create_work_item"}
-    assert "read by test" in result.content[0].text  # type: ignore[union-attr]
+    assert isinstance(result.content[0], TextContent)
+    assert "read by test" in result.content[0].text
 
 
 def test_the_delete_tool_is_listed_only_for_a_token_that_holds_it(client: TestClient) -> None:
@@ -263,6 +266,61 @@ def test_concurrent_clients_keep_their_scope(client: TestClient) -> None:
         writer, reader = pool.map(use_session, [OWUI_TOKEN, AGENT_TOKEN])
     assert writer[0] and "not in the allowlist" in writer[1]
     assert not reader[0] and "not available to this token" in reader[1]
+
+
+@pytest.mark.parametrize("reject", [False, True], ids=["success", "upstream-error"])
+def test_clients_use_their_own_upstream_key_and_close_transports(monkeypatch: pytest.MonkeyPatch, reject: bool) -> None:
+    config = settings(
+        plane_mcp_allowed_hosts=["plane-mcp"],
+        tokens={
+            OWUI_TOKEN: token_entry("open-webui", grant="maintainer", upstream="webui"),
+            AGENT_TOKEN: token_entry("agent", grant="maintainer", upstream="agent"),
+        },
+        upstreams={"webui": upstream(key="webui-key"), "agent": upstream(key="agent-key")},
+    )
+    transports: list[RecordingTransport] = []
+
+    class RecordingTransport(httpx2.MockTransport):
+        def __init__(self) -> None:
+            super().__init__(self.reply)
+            self.requests: list[httpx2.Request] = []
+            self.closes = 0
+
+        def reply(self, request: httpx2.Request) -> httpx2.Response:
+            self.requests.append(request)
+            if reject:
+                return httpx2.Response(403, json={"detail": "private upstream data"})
+            if request.method == "GET":
+                return httpx2.Response(200, json={"results": [{"id": PROJECT}]})
+            return httpx2.Response(201, json={"id": "comment-1"})
+
+        async def aclose(self) -> None:
+            self.closes += 1
+            await super().aclose()
+
+    def factory(settings: Settings, *, api_key: str) -> PlaneClient:
+        transport = RecordingTransport()
+        transports.append(transport)
+        return PlaneClient(settings, api_key=api_key, transport=transport)
+
+    monkeypatch.setattr("app.services.upstream.PlaneClient", factory)
+    with TestClient(create_app(config), base_url="http://plane-mcp") as client:
+        sessions = [
+            (initialize(client, bearer)[1], key)
+            for bearer, key in ((OWUI_TOKEN, "webui-key"), (AGENT_TOKEN, "agent-key"))
+        ]
+        for tool, method, arguments in (
+            ("list_projects", "GET", {}),
+            ("create_comment", "POST", {"project_id": PROJECT, "issue_id": ISSUE, "comment_html": "<p>test</p>"}),
+        ):
+            for headers, key in sessions:
+                result = rpc(client, headers, "tools/call", name=tool, arguments=arguments)["result"]
+                assert result.get("isError", False) is reject
+                assert "private upstream data" not in str(result)
+                (request,) = transports[-1].requests
+                assert (request.method, request.headers["x-api-key"]) == (method, key)
+                assert transports[-1].closes == 1
+    assert len(transports) == 4
 
 
 def test_duplicate_identity_headers_do_not_change_an_existing_session(client: TestClient) -> None:
