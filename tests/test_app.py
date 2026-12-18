@@ -193,6 +193,38 @@ def test_the_delete_tool_is_listed_only_for_a_token_that_holds_it(client: TestCl
     assert "delete_work_item" not in tool_names(client, agent_headers)
 
 
+def test_wire_tool_catalogue_describes_actual_inputs_and_effects(client: TestClient) -> None:
+    _, headers = initialize(client, OWUI_TOKEN)
+    tools = {tool["name"]: tool for tool in rpc(client, headers, "tools/list")["result"]["tools"]}
+    assert len(tools) == 15
+    assert {name for name, tool in tools.items() if tool["annotations"]["destructiveHint"]} == {
+        "update_work_item",
+        "archive_work_item",
+        "delete_work_item",
+    }
+    for name, tool in tools.items():
+        annotations = tool["annotations"]
+        read = name.startswith(("list_", "get_"))
+        assert annotations["readOnlyHint"] is read
+        assert annotations["idempotentHint"] is read
+        assert annotations["openWorldHint"] is True
+        schema = tool["inputSchema"]
+        assert schema["additionalProperties"] is False
+        for field, prop in schema["properties"].items():
+            if field.endswith(("_id", "_ids")):
+                if field not in schema.get("required", []):
+                    non_null, null = prop["anyOf"]
+                    assert null == {"type": "null"}
+                    prop = non_null
+                assert prop.get("items", prop)["format"] == "uuid", (name, field)
+    for name in ("create_work_item", "update_work_item"):
+        priority = tools[name]["inputSchema"]["properties"]["priority"]
+        assert priority["anyOf"] == [
+            {"type": "string", "enum": ["urgent", "high", "medium", "low", "none"]},
+            {"type": "null"},
+        ]
+
+
 # --- session binding over the wire ----------------------------------------------
 
 

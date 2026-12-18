@@ -1,9 +1,7 @@
 """Pydantic models for Plane's v1 payloads.
 
-These describe the subset this server uses. Every model forbids nothing and
-ignores unknown keys (`extra="ignore"` is pydantic's default for `BaseModel`
-only if configured): Plane adds fields between versions, and a strict model
-would break the moment it does. What we *do* send is typed strictly.
+Response models tolerate extra fields from different Plane versions.
+Requests use the same UUID, priority and text constraints as the MCP tools.
 
 Shapes taken from Plane's API reference and its own TypeScript types; see
 NOTES.md F5. `state` and `labels` arrive as nested objects when the list is
@@ -30,13 +28,13 @@ def _resource_id(value: str) -> str:
 
 # Inputs have a stricter contract than IDs returned by different Plane versions.
 ResourceId = Annotated[str, AfterValidator(_resource_id), Field(json_schema_extra={"format": "uuid"})]
-Uuid = Annotated[str, Field(min_length=1)]
+ResponseId = Annotated[str, Field(min_length=1)]
 Html = Annotated[str, Field(max_length=200_000)]
+WorkItemTitle = Annotated[str, Field(min_length=1, max_length=255, pattern=r"\S")]
+CommentHtml = Annotated[str, Field(min_length=1, max_length=200_000, pattern=r"\S")]
 
 Priority = Literal["urgent", "high", "medium", "low", "none"]
 StateGroup = Literal["backlog", "unstarted", "started", "completed", "cancelled"]
-
-PRIORITIES: tuple[Priority, ...] = ("urgent", "high", "medium", "low", "none")
 
 
 class PlaneModel(BaseModel):
@@ -46,24 +44,24 @@ class PlaneModel(BaseModel):
 
 
 class Project(PlaneModel):
-    id: Uuid
+    id: ResponseId
     name: str = ""
     identifier: str = ""
     description: str = ""
 
 
 class Module(PlaneModel):
-    id: Uuid
+    id: ResponseId
     name: str = ""
     description: str = ""
     status: str | None = None
-    project_id: Uuid | None = None
+    project_id: ResponseId | None = None
 
 
 class StateRef(PlaneModel):
     """A state, possibly nested inside a work item."""
 
-    id: Uuid
+    id: ResponseId
     name: str = ""
     group: str = ""
     color: str | None = None
@@ -71,14 +69,14 @@ class StateRef(PlaneModel):
 
 
 class LabelRef(PlaneModel):
-    id: Uuid
+    id: ResponseId
     name: str = ""
     color: str | None = None
     parent: str | None = None
 
 
 class MemberRef(PlaneModel):
-    id: Uuid
+    id: ResponseId
     display_name: str = ""
     email: str | None = None
 
@@ -86,18 +84,18 @@ class MemberRef(PlaneModel):
 class ModuleRef(PlaneModel):
     """A module, possibly nested inside a work item."""
 
-    id: Uuid
+    id: ResponseId
     name: str = ""
 
 
 class WorkItem(PlaneModel):
-    id: Uuid
+    id: ResponseId
     name: str = ""
     description_html: str = ""
     description_stripped: str | None = None
     priority: str = "none"
     sequence_id: int | None = None
-    project_id: Uuid | None = None
+    project_id: ResponseId | None = None
     # Nested when expanded, an id string when not.
     state: StateRef | str | None = None
     labels: list[LabelRef | str] = Field(default_factory=list)
@@ -143,7 +141,7 @@ class WorkItem(PlaneModel):
 
 
 class Comment(PlaneModel):
-    id: Uuid
+    id: ResponseId
     comment_html: str = ""
     comment_stripped: str | None = None
     created_at: str | None = None
@@ -179,11 +177,11 @@ class CreateWorkItem(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    name: Annotated[str, Field(min_length=1, max_length=255)]
+    name: WorkItemTitle
     description_html: Html | None = None
-    state_id: Uuid | None = None
-    labels: list[Uuid] | None = None
-    assignees: list[Uuid] | None = None
+    state_id: ResourceId | None = None
+    labels: list[ResourceId] | None = None
+    assignees: list[ResourceId] | None = None
     priority: Priority | None = None
 
     def payload(self) -> dict[str, Any]:
@@ -200,11 +198,11 @@ class UpdateWorkItem(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    name: Annotated[str, Field(min_length=1, max_length=255)] | None = None
+    name: WorkItemTitle | None = None
     description_html: Html | None = None
-    state_id: Uuid | None = None
-    labels: list[Uuid] | None = None
-    assignees: list[Uuid] | None = None
+    state_id: ResourceId | None = None
+    labels: list[ResourceId] | None = None
+    assignees: list[ResourceId] | None = None
     priority: Priority | None = None
 
     def payload(self) -> dict[str, Any]:
@@ -218,4 +216,4 @@ class CreateComment(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    comment_html: Annotated[str, Field(min_length=1, max_length=200_000)]
+    comment_html: CommentHtml

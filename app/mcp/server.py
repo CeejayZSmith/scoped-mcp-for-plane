@@ -19,6 +19,7 @@ from typing import Any
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import Tool
 
 from app.auth import current_token
 from app.config import Settings, Token
@@ -38,20 +39,27 @@ class GuardedServer(MCPServer):
         # NOT `self.settings`: the SDK uses that name for its own transport options.
         self.app_settings = settings
 
-    async def list_tools(self) -> list[Any]:
-        tools = await super().list_tools()
+    async def list_tools(self) -> list[Tool]:
         token = current_token()
         if token is None:
             # Unauthenticated requests never reach a handler, but be explicit:
             # no token, no tools.
             return []
-        return [tool for tool in tools if may_use(token, tool.name)]
+        return [
+            tool.model_copy(update={"input_schema": {**tool.input_schema, "additionalProperties": False}})
+            for tool in await super().list_tools()
+            if may_use(token, tool.name)
+        ]
 
     async def call_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> Any:
-        token = current_token()
-        allowed = {tool.name for tool in await self.list_tools()}
-        if token is None or name not in allowed:
+        tool = next((item for item in await self.list_tools() if item.name == name), None)
+        if tool is None:
             raise ToolError(f"Tool {name!r} is not available to this token.")
+        # SDK argument models ignore extras by default. Never silently discard
+        # a misspelled filter or field and then execute a different operation.
+        unknown = arguments.keys() - tool.input_schema.get("properties", {}).keys()
+        if unknown:
+            raise ToolError(f"Unknown arguments for {name}: {', '.join(sorted(unknown))}")
         return await super().call_tool(name, arguments, context)
 
 

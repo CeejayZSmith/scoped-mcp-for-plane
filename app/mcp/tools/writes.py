@@ -17,29 +17,29 @@ from pydantic import Field
 
 from app.config import Settings, Token
 from app.mcp.server import GuardedServer, current_user
-from app.mcp.tools.reads import ProjectId, _summary_item
+from app.mcp.tools.reads import IssueId, ProjectId, _summary_item
 from app.plane.errors import PlaneError
 from app.plane.schemas import (
-    PRIORITIES,
+    CommentHtml,
     CreateComment,
     CreateWorkItem,
+    Html,
+    Priority,
+    ResourceId,
     UpdateWorkItem,
     WorkItem,
+    WorkItemTitle,
 )
 from app.services import writes
 
-# Creating is not idempotent: calling twice makes two work items / two comments.
-CREATE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False)
-# A PATCH is idempotent: applying the same fields twice leaves the same result.
-UPDATE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True)
-# Archive and delete remove the item from the normal list. Archive is reversible;
-# delete is not reversible through the API on CE (NOTES.md, F8).
-DESTRUCTIVE = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False)
-RESTORE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True)
+# No replay guarantees for writes. Updates can clear collections or remove
+# memberships, and a compound move can fail after its first mutation.
+ADDITIVE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True)
+DESTRUCTIVE = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=True)
 
-IssueId = Annotated[str, Field(description="Work item (issue) UUID")]
-Description = Annotated[str | None, Field(description="Description as HTML", max_length=200_000)]
-Priority = Annotated[str | None, Field(description="One of: " + ", ".join(PRIORITIES))]
+Description = Annotated[Html | None, Field(description="HTML description; an empty string clears the text")]
+PriorityInput = Annotated[Priority | None, Field(description="Plane priority; use 'none' for no priority")]
+StateId = Annotated[ResourceId | None, Field(description="Target state UUID; completion requires explicit permission")]
 
 
 async def _guard(settings: Settings, token: Token, call: Any) -> Any:
@@ -50,23 +50,23 @@ async def _guard(settings: Settings, token: Token, call: Any) -> Any:
 
 
 def register_write_tools(server: GuardedServer, settings: Settings) -> None:
-    @server.tool(title="Create work item", annotations=CREATE)
+    @server.tool(title="Create work item", annotations=ADDITIVE)
     async def create_work_item(
         project_id: ProjectId,
-        name: Annotated[str, Field(description="Work item title", min_length=1, max_length=255)],
+        name: Annotated[WorkItemTitle, Field(description="Work item title")],
         description_html: Description = None,
-        module_id: Annotated[str | None, Field(description="Module to file it in")] = None,
-        state_id: Annotated[str | None, Field(description="State to set; its group must be permitted")] = None,
-        label_ids: Annotated[list[str] | None, Field(description="Label ids to attach")] = None,
-        assignee_ids: Annotated[list[str] | None, Field(description="Member ids to assign")] = None,
-        priority: Priority = None,
+        module_id: Annotated[ResourceId | None, Field(description="Module UUID to file the new item in")] = None,
+        state_id: StateId = None,
+        label_ids: Annotated[list[ResourceId] | None, Field(description="Label UUIDs; [] requests no labels")] = None,
+        assignee_ids: Annotated[
+            list[ResourceId] | None, Field(description="Member UUIDs; [] requests no assignees")
+        ] = None,
+        priority: PriorityInput = None,
     ) -> dict[str, Any]:
-        """Create a work item in a project.
+        """Create a new work item. Omitted or null fields use Plane defaults.
 
-        A state, priority, labels or a module each need their own permission.
-        Filing directly into a completion state additionally needs the
-        completion permission and an upstream that permits it; otherwise the
-        server refuses and you post a comment with evidence instead.
+        State, priority, labels, assignment and module each require a field permission.
+        Filing in a module uses a separate request. Check the result before retrying a failed create.
         """
         token = current_user()
         body = CreateWorkItem(
@@ -75,31 +75,36 @@ def register_write_tools(server: GuardedServer, settings: Settings) -> None:
             state_id=state_id,
             labels=label_ids,
             assignees=assignee_ids,
-            priority=priority,  # type: ignore[arg-type]
+            priority=priority,
         )
         item: WorkItem = await _guard(
             settings, token, writes.create_work_item(settings, token, project_id, body, module_id=module_id)
         )
         return _summary_item(item)
 
-    @server.tool(title="Update work item", annotations=UPDATE)
+    @server.tool(title="Update work item", annotations=DESTRUCTIVE)
     async def update_work_item(
         project_id: ProjectId,
         issue_id: IssueId,
-        name: Annotated[str | None, Field(description="New title", min_length=1, max_length=255)] = None,
+        name: Annotated[WorkItemTitle | None, Field(description="Replacement title")] = None,
         description_html: Description = None,
-        state_id: Annotated[str | None, Field(description="New state; its group must be permitted")] = None,
-        module_id: Annotated[str | None, Field(description="Move it to this module")] = None,
-        label_ids: Annotated[list[str] | None, Field(description="Replace labels with these ids")] = None,
-        assignee_ids: Annotated[list[str] | None, Field(description="Replace assignees with these member ids")]
-        | None = None,
-        priority: Priority = None,
+        state_id: StateId = None,
+        module_id: Annotated[
+            ResourceId | None, Field(description="Move to this module UUID, replacing all others")
+        ] = None,
+        label_ids: Annotated[
+            list[ResourceId] | None, Field(description="Replace labels by UUID; [] clears all labels")
+        ] = None,
+        assignee_ids: Annotated[
+            list[ResourceId] | None, Field(description="Replace members by UUID; [] clears all assignees")
+        ] = None,
+        priority: PriorityInput = None,
     ) -> dict[str, Any]:
-        """Update a work item's name, description, state, module, labels or priority.
+        """Change at least one work item field. Omitted or null fields stay unchanged.
 
-        Only the fields supplied are changed. Each field beyond name and
-        description needs its own permission; a token without it is refused
-        rather than silently skipped.
+        Label and assignee lists replace existing values; [] clears the list. A module move
+        replaces all prior memberships and uses multiple requests that can partially succeed.
+        Fields other than title and description require separate permissions.
         """
         token = current_user()
         body = UpdateWorkItem(
@@ -108,7 +113,7 @@ def register_write_tools(server: GuardedServer, settings: Settings) -> None:
             state_id=state_id,
             labels=label_ids,
             assignees=assignee_ids,
-            priority=priority,  # type: ignore[arg-type]
+            priority=priority,
         )
         item: WorkItem = await _guard(
             settings,
@@ -117,17 +122,13 @@ def register_write_tools(server: GuardedServer, settings: Settings) -> None:
         )
         return _summary_item(item)
 
-    @server.tool(title="Create comment", annotations=CREATE)
+    @server.tool(title="Create comment", annotations=ADDITIVE)
     async def create_comment(
         project_id: ProjectId,
         issue_id: IssueId,
-        comment_html: Annotated[str, Field(description="Comment body as HTML", min_length=1, max_length=200_000)],
+        comment_html: Annotated[CommentHtml, Field(description="Comment body as HTML")],
     ) -> dict[str, Any]:
-        """Post a comment on a work item.
-
-        This is how an agent records evidence it has finished something. It is
-        a new comment every time, never an edit of an existing one.
-        """
+        """Append a new HTML comment to a work item. Repeating the call creates another comment."""
         token = current_user()
         body = CreateComment(comment_html=comment_html)
         created = await _guard(settings, token, writes.create_comment(settings, token, project_id, issue_id, body))
@@ -139,19 +140,14 @@ def register_write_tools(server: GuardedServer, settings: Settings) -> None:
 
     @server.tool(title="Archive work item", annotations=DESTRUCTIVE)
     async def archive_work_item(project_id: ProjectId, issue_id: IssueId) -> dict[str, Any]:
-        """Move a work item to the project's archive.
-
-        Plane CE only archives work items whose state is completed or
-        cancelled; anything else is refused by Plane with a clear error.
-        Archiving is reversible with `restore_archived_work_item`.
-        """
+        """Remove a work item from the active list by archiving it, where supported by the Plane API."""
         token = current_user()
         item: WorkItem = await _guard(settings, token, writes.archive_work_item(settings, token, project_id, issue_id))
         return _summary_item(item)
 
-    @server.tool(title="Restore archived work item", annotations=RESTORE)
+    @server.tool(title="Restore archived work item", annotations=ADDITIVE)
     async def restore_archived_work_item(project_id: ProjectId, issue_id: IssueId) -> dict[str, Any]:
-        """Return an archived work item to the project."""
+        """Return an archived item to the active list where supported. This cannot recover a deleted item."""
         token = current_user()
         item: WorkItem = await _guard(
             settings, token, writes.restore_archived_work_item(settings, token, project_id, issue_id)
@@ -160,12 +156,7 @@ def register_write_tools(server: GuardedServer, settings: Settings) -> None:
 
     @server.tool(title="Delete work item", annotations=DESTRUCTIVE)
     async def delete_work_item(project_id: ProjectId, issue_id: IssueId) -> dict[str, Any]:
-        """Delete a work item.
-
-        This is irreversible through the Plane API. On Plane Community
-        Edition the item disappears from every API list and cannot be restored
-        by this server; only an operator can recover it.
-        """
+        """Delete a work item and check it is no longer readable. This server cannot undo deletion."""
         token = current_user()
         await _guard(settings, token, writes.delete_work_item(settings, token, project_id, issue_id))
         return {"id": issue_id, "deleted": True}

@@ -168,6 +168,55 @@ async def test_each_project_tool_stops_at_the_project_boundary(
 
 
 @pytest.mark.parametrize(
+    ("tool", "field", "value", "detail"),
+    [
+        ("list_modules", "project_id", "../projects", "expected a UUID"),
+        ("get_work_item", "issue_id", 42, "valid string"),
+        ("list_work_items", "limit", "2", "valid integer"),
+        ("list_work_items", "state_id", "Todo", "expected a UUID"),
+        ("list_work_items", "label_id", "bug", "expected a UUID"),
+        ("update_work_item", "module_id", "roadmap", "expected a UUID"),
+        ("update_work_item", "assignee_ids", ["Alice"], "expected a UUID"),
+        ("update_work_item", "label_ids", ["bug"], "expected a UUID"),
+        ("update_work_item", "priority", "critical", "urgent"),
+        ("update_work_item", "lables", [], "Unknown arguments"),
+        ("create_work_item", "name", " \t", "pattern"),
+        ("create_comment", "comment_html", "", "at least 1 character"),
+    ],
+)
+async def test_invalid_arguments_report_the_field_without_reaching_plane(
+    server: GuardedServer, plane: Recorder, tool: str, field: str, value: Any, detail: str
+) -> None:
+    defaults = (PROJECT_READS | WRITES)[tool]
+    result = await call_as(server, token(grant="maintainer"), tool, {"project_id": PROJECT, **defaults, field: value})
+    text = result.content[0].text
+    assert result.is_error and field in text and detail in text
+    assert plane.requests == []
+
+
+async def test_normalized_ids_and_empty_collections_reach_plane(server: GuardedServer, plane: Recorder) -> None:
+    project = OTHER_PROJECT
+    who = token(grant="maintainer", projects=[project])
+    result = await call_as(
+        server,
+        who,
+        "update_work_item",
+        {
+            "project_id": project.upper(),
+            "issue_id": ISSUE,
+            "state_id": None,
+            "label_ids": [],
+            "assignee_ids": [],
+            "priority": "none",
+        },
+    )
+    assert not result.is_error, result.content
+    patch = next(request for request in plane.requests if request.method == "PATCH")
+    assert f"/projects/{project}/" in patch.url.path
+    assert json.loads(patch.content) == {"labels": [], "assignees": [], "priority": "none"}
+
+
+@pytest.mark.parametrize(
     ("permission", "tool"),
     [("work_item:archive", "archive_work_item"), ("work_item:restore", "restore_archived_work_item")],
 )

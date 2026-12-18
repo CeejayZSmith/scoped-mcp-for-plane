@@ -320,7 +320,7 @@ async def test_all_writers_are_marked_non_read_only(server: GuardedServer) -> No
         annotations = tools[name].annotations
         assert annotations is not None
         assert annotations.read_only_hint is False
-        assert annotations.destructive_hint is False
+        assert annotations.destructive_hint is (name == "update_work_item")
 
 
 def test_the_whole_surface_is_the_registered_tools() -> None:

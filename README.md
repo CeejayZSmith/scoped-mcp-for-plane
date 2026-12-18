@@ -126,6 +126,11 @@ and `In Progress`. Use the exact workflow names for your projects.
 Archive operations require corresponding upstream routes. Plane CE v1.5.1
 does not expose these through its public REST v1 API.
 
+Use UUIDs for resource arguments. On updates, omitted or `null` fields stay
+unchanged; `[]` clears labels or assignees. Setting `module_id` replaces existing
+module memberships. A move can partially succeed, so check the item before
+retrying a failed write.
+
 ### What Plane cannot do, and this server does not fake
 
 Plane CE's `DELETE` retains the row and hides it from every API read. There is
