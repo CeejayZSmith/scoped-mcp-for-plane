@@ -2,6 +2,14 @@
 
 Dated record of decisions and changes. Newest first.
 
+## Unreleased
+
+### Removed
+
+- The one-off legacy module backfill helper is retired for 1.0. See
+  [Repair missing legacy module assignments](docs/deployment.md#repair-missing-legacy-module-assignments)
+  for the supported in-place migration.
+
 ## 2026-12-11 — config file, referenced secrets, state allowlists  (0.3.0)
 
 Internal, pre-release change; no backward-compatibility shims are provided for
@@ -90,12 +98,6 @@ work item's module, so the failure was invisible from the client.
   mention the module (e.g. a state-only change) used to echo `modules: []`
   because the PATCH response carries no module data. Every update now reads
   membership back, so the response matches the stored state.
-
-### Added
-
-- `scripts/backfill_modules.py`: applies an explicit `{issue_id: module_id}`
-  mapping to items created before the fix. Operator-run, never inferred from
-  titles, and safe to run twice.
 
 ### Tests
 
