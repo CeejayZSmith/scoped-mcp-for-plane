@@ -189,11 +189,11 @@ def test_a_roles_config_resolves_every_reference(tmp_path: Path) -> None:
     """The three-role shape: three upstreams, one explicit-permission token."""
     secrets_dir = tmp_path / "secrets"
     secrets_dir.mkdir()
-    for role in ("coder", "reviewer", "pm"):
+    for role in ("coder", "reviewer", "projectmanager"):
         (secrets_dir / role).write_text(f"key-{role}", encoding="utf-8")
-    pm = '["project:list","work_item:update","work_item:update:state","state:set-completed"]'
+    manager_permissions = '["project:list","work_item:update","work_item:update:state","state:set-completed"]'
     (secrets_dir / "tokens").write_text(
-        "coder-agent-a=" + "c" * 40 + "\nreviewer-agent-a=" + "r" * 40 + f"\nopen-webui-pm={'p' * 40}\n",
+        "coder=" + "c" * 40 + "\nreviewer=" + "r" * 40 + f"\nprojectmanager={'p' * 40}\n",
         encoding="utf-8",
     )
     data: dict[str, Any] = {
@@ -201,28 +201,28 @@ def test_a_roles_config_resolves_every_reference(tmp_path: Path) -> None:
         "upstreams": {
             "coder": {"plane_key_ref": "coder", "states": ["Backlog", "Todo"]},
             "reviewer": {"plane_key_ref": "reviewer", "states": ["*"]},
-            "pm": {"plane_key_ref": "pm", "states": ["*"]},
+            "projectmanager": {"plane_key_ref": "projectmanager", "states": ["*"]},
         },
         "tokens": {
             "a": {
-                "token_ref": "coder-agent-a",
+                "token_ref": "coder",
                 "name": "coder",
                 "grant": "developer",
                 "upstream": "coder",
                 "projects": [PROJECT],
             },
             "b": {
-                "token_ref": "reviewer-agent-a",
+                "token_ref": "reviewer",
                 "name": "reviewer",
                 "grant": "reviewer",
                 "upstream": "reviewer",
                 "projects": [PROJECT],
             },
             "c": {
-                "token_ref": "open-webui-pm",
-                "name": "pm",
-                "upstream": "pm",
-                "permissions": json.loads(pm),
+                "token_ref": "projectmanager",
+                "name": "projectmanager",
+                "upstream": "projectmanager",
+                "permissions": json.loads(manager_permissions),
                 "projects": ["*"],
             },
         },
@@ -230,10 +230,10 @@ def test_a_roles_config_resolves_every_reference(tmp_path: Path) -> None:
     path = write_config(tmp_path, data)
     resolved = SecretResolver({}, secret_dirs=(secrets_dir,))
     settings = load_settings(path, environ={}, resolver=resolved)
-    assert set(settings.token_names()) == {"coder", "reviewer", "pm"}
+    assert set(settings.token_names()) == {"coder", "reviewer", "projectmanager"}
     pm_token = settings.token_for("p" * 40)
     assert pm_token is not None
-    assert settings.upstream_for(pm_token).plane_key.get_secret_value() == "key-pm"
+    assert settings.upstream_for(pm_token).plane_key.get_secret_value() == "key-projectmanager"
     assert not pm_token.can("work_item:delete")
 
 

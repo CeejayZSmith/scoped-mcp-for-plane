@@ -28,9 +28,9 @@ start on the selected project. You can edit each token's scope in `config.json`.
 
 | Upstream | Token references | Access |
 |---|---|---|
-| coder | `coder-agent-a`, `coder-agent-b` | developer |
-| reviewer | `reviewer-agent-a` | reviewer |
-| pm | `open-webui-pm` | maintainer minus delete |
+| coder | `coder` | developer |
+| reviewer | `reviewer` | reviewer |
+| projectmanager | `projectmanager` | maintainer minus delete |
 
 For unrestricted project scope, pass `--all-projects` and confirm. This exposes
 every project each Plane key can access. State permissions are independent.
@@ -54,8 +54,8 @@ docker compose run --rm -T setup --json < /private/setup.json
 }
 ```
 
-With `--roles`, omit `grant` and use `coder`, `reviewer` and `pm` as the names
-in `keys` and optional `states`. A project of `"*"` also requires `--all-projects`.
+With `--roles`, omit `grant` and use `coder`, `reviewer` and `projectmanager`
+as the names in `keys` and optional `states`. A project of `"*"` also requires `--all-projects`.
 
 ## Changes and recovery
 

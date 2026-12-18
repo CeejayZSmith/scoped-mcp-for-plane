@@ -10,6 +10,8 @@ Dated record of decisions and changes. Newest first.
   image, Compose project and service, and MCP server name. See the
   [migration and rollback guide](docs/deployment.md#migrating-a-pinned-deployment).
 - Build the 1.0.0 wheel and image with locked dependencies.
+- The `--roles` preset creates one token per role: `coder` (developer),
+  `reviewer` (reviewer) and `projectmanager` (maintainer minus delete).
 
 ### Removed
 

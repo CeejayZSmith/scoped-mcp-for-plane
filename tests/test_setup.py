@@ -60,11 +60,13 @@ def test_wizard_grant_and_scope(
 
 
 def test_scripted_roles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    keys = {"coder": "one", "reviewer": "two", "pm": "three"}
+    keys = {"coder": "one", "reviewer": "two", "projectmanager": "three"}
     assert scripted(tmp_path, monkeypatch, "--roles", keys=keys, states={"coder": ["Testing"]}) == 0
     settings = loaded(tmp_path)
-    assert len(settings.tokens) == 4
-    for token in settings.tokens.values():
+    assert len(settings.tokens) == 3
+    by_name = {token.name: token for token in settings.tokens.values()}
+    assert set(by_name) == {"coder", "reviewer", "projectmanager"}
+    for token in by_name.values():
         upstream = settings.upstream_for(token)
         assert upstream.plane_key.get_secret_value() == keys[token.upstream]
         assert token.projects == (PROJECT,)
@@ -73,12 +75,20 @@ def test_scripted_roles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
             assert upstream.states == ("Testing",)
         else:
             assert not upstream.allows_state("Done")
+    assert by_name["coder"].grant == "developer"
+    assert by_name["reviewer"].grant == "reviewer"
+    assert by_name["projectmanager"].permissions is not None
+    assert "work_item:delete" not in by_name["projectmanager"].permissions
 
 
 def test_basic_rerun_cannot_replace_an_existing_roles_installation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    keys = {"coder": "synthetic-coder-key", "reviewer": "synthetic-reviewer-key", "pm": "synthetic-pm-key"}
+    keys = {
+        "coder": "synthetic-coder-key",
+        "reviewer": "synthetic-reviewer-key",
+        "projectmanager": "synthetic-projectmanager-key",
+    }
     assert scripted(tmp_path, monkeypatch, "--roles", keys=keys) == 0
     before = snapshot(tmp_path)
     existing = loaded(tmp_path)
@@ -196,25 +206,25 @@ def test_failed_rotation_and_invalid_policy_preserve_deployment(
 
 
 def test_targeted_rotation_and_policy_reload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    keys = {"coder": "one", "reviewer": "two", "pm": "three"}
+    keys = {"coder": "one", "reviewer": "two", "projectmanager": "three"}
     assert scripted(tmp_path, monkeypatch, "--roles", keys=keys, states={"coder": ["Testing"]}) == 0
     policy = tmp_path / "config.json"
     updated = json.loads(policy.read_text())
-    updated["tokens"]["coder-agent-b"]["grant"] = "observer"
+    updated["tokens"]["reviewer"]["grant"] = "observer"
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(updated)))
     assert setup.main(tmp_path, ["--apply-policy"]) == 0
     before = snapshot(tmp_path)
     original = {token.name: value for value, token in loaded(tmp_path).tokens.items()}
-    assert setup.main(tmp_path, ["--rotate-token", "coder-agent-a"]) == 0
+    assert setup.main(tmp_path, ["--rotate-token", "coder"]) == 0
     fresh = loaded(tmp_path)
     current = {token.name: value for value, token in fresh.tokens.items()}
-    assert {ref for ref in current if current[ref] != original[ref]} == {"coder-agent-a"}
+    assert {ref for ref in current if current[ref] != original[ref]} == {"coder"}
     with TestClient(create_app(fresh), base_url="http://localhost:8000") as client:
-        old = client.post("/mcp", headers={"authorization": f"Bearer {original['coder-agent-a']}"})
+        old = client.post("/mcp", headers={"authorization": f"Bearer {original['coder']}"})
         assert old.status_code == 401
         for ref, value in current.items():
             _, headers = initialize(client, value)
-            assert ("create_work_item" in tool_names(client, headers)) == (ref in {"coder-agent-a", "open-webui-pm"})
+            assert ("create_work_item" in tool_names(client, headers)) == (ref in {"coder", "projectmanager"})
     assert fresh.upstreams["coder"].states == ("Testing",)
     assert {key for key, value in snapshot(tmp_path).items() if value != before[key]} == {Path(".secrets/tokens")}
     before = snapshot(tmp_path)

@@ -19,7 +19,7 @@ from app.plane.schemas import ResourceId
 from app.secrets import SecretError
 
 DEFAULT_STATES = ["Backlog", "Todo", "In Progress"]
-ROLES = ("coder", "reviewer", "pm")
+ROLES = ("coder", "reviewer", "projectmanager")
 
 
 class SetupInput(BaseModel):
@@ -52,7 +52,7 @@ def wizard(roles: bool, all_projects: bool) -> SetupInput:
         project = input("Project UUID (after /projects/ in the project URL): ").strip()
     grant = "observer"
     if roles:
-        print("Creates two developer tokens, a reviewer and a project manager (maintainer minus delete).")
+        print("Creates a coder (developer), a reviewer (reviewer) and a project manager (maintainer minus delete).")
     else:
         print("Grants:", ", ".join(GRANTS))
         grant = input("Grant [observer]: ").strip() or "observer"
@@ -89,10 +89,9 @@ def policy(data: SetupInput, *, roles: bool, all_projects: bool) -> ConfigFile:
         tokens[ref] = {"name": ref, "token_ref": ref, "upstream": upstream, "projects": [data.project], **access}
 
     if roles:
-        add("coder-agent-a", "coder", grant="developer")
-        add("coder-agent-b", "coder", grant="developer")
-        add("reviewer-agent-a", "reviewer", grant="reviewer")
-        add("open-webui-pm", "pm", permissions=sorted(GRANTS["maintainer"] - {"work_item:delete"}))
+        add("coder", "coder", grant="developer")
+        add("reviewer", "reviewer", grant="reviewer")
+        add("projectmanager", "projectmanager", permissions=sorted(GRANTS["maintainer"] - {"work_item:delete"}))
     else:
         add("client", "default", grant=data.grant)
     return ConfigFile.model_validate({"plane": data.plane, "upstreams": upstreams, "tokens": tokens})
@@ -126,7 +125,7 @@ def _run(root: Path, args: argparse.Namespace) -> None:
 
 def main(root: Path, argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=f"{DISPLAY_NAME}: {__doc__}")
-    parser.add_argument("--roles", action="store_true", help="create the coder, reviewer and PM preset")
+    parser.add_argument("--roles", action="store_true", help="create the coder, reviewer and project manager preset")
     parser.add_argument("--all-projects", action="store_true", help="explicitly opt in to every visible project")
     parser.add_argument("--json", action="store_true", help="read setup JSON from standard input")
     actions = parser.add_mutually_exclusive_group()
