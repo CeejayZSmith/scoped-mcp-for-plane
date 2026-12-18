@@ -48,21 +48,6 @@ LOCAL_SECRET_DIR = Path(".secrets")
 TOKENS_FILE = "tokens"
 
 
-def _secret_dirs(environ: Mapping[str, str]) -> tuple[Path, ...]:
-    """`/run/secrets`, then `.secrets`, plus any `PLANE_SECRETS_DIR` override.
-
-    The override is inserted after `/run/secrets` so Docker secrets still win,
-    and before the working-directory default so a mounted directory is found
-    even when the process cwd is elsewhere.
-    """
-    dirs: list[Path] = [DEFAULT_SECRET_DIR]
-    override = environ.get("PLANE_SECRETS_DIR")
-    if override:
-        dirs.append(Path(override))
-    dirs.append(LOCAL_SECRET_DIR)
-    return tuple(dirs)
-
-
 class SecretResolver:
     """Resolves `*_ref` names to secret values from one fixed precedence."""
 
@@ -70,10 +55,10 @@ class SecretResolver:
         self,
         environ: Mapping[str, str] | None = None,
         *,
-        secret_dirs: tuple[Path, ...] | None = None,
+        secret_dirs: tuple[Path, ...] = (DEFAULT_SECRET_DIR, LOCAL_SECRET_DIR),
     ) -> None:
         self._environ = environ if environ is not None else os.environ
-        self._secret_dirs = secret_dirs if secret_dirs is not None else _secret_dirs(self._environ)
+        self._secret_dirs = secret_dirs
 
     # --- file helpers -----------------------------------------------------
 

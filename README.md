@@ -204,14 +204,15 @@ Resolution order for each secret, first that exists wins:
 
 1. the environment variable (`PLANE_KEY__<REF>`, `MCP_TOKEN__<ref>`);
 2. `<VAR>_FILE`, a path to a file holding it;
-3. `$PLANE_SECRETS_DIR/<name>` (set by compose to the mounted directory);
-4. `/run/secrets/<name>` (Docker `secrets:`);
-5. `./.secrets/<name>`.
+3. `/run/secrets/<name>` (Docker `secrets:`);
+4. `./.secrets/<name>`.
 
 The upstream named `default` also accepts `PLANE_API_KEY`, which is what the
 quick-start script relies on. Setting both a variable and its `_FILE`, or a
-variable to a blank value, is an error, not a fall-through. With a read-only
-root filesystem the secrets file is mounted, never written by the server.
+variable to a blank value, is an error, not a fall-through. Under compose the
+secrets arrive through Docker `secrets:`, which Docker copies into
+`/run/secrets/` with its own ownership, so `.secrets/` stays `600` on the host
+and the server never writes to it.
 
 ### Three roles
 
@@ -256,13 +257,14 @@ docker compose up -d
 docker compose logs -f
 ```
 
-`config.json` and the `.secrets/` directory are bind-mounted read-only; compose
-points the resolver at the mount with `PLANE_SECRETS_DIR`. Mounting the whole
-directory (rather than one Docker `secrets:` entry per upstream) means
-`config.json` can name any upstreams without also editing compose. Changing a
-grant or a state list is an edit to `config.json`; rotating a key or a token is
-a change under `.secrets/`. Either way, `docker compose up -d` (or
-`--force-recreate` after a permission change) applies it.
+`config.json` is bind-mounted read-only; the secrets are Docker `secrets:`,
+copied into `/run/secrets/` with the container's own ownership so `.secrets/`
+can stay `600` on the host. `sync-secrets.sh` rewrites compose's secret list
+from `config.json`, so adding an upstream never leaves compose declaring fewer
+secrets than the config refers to (which Docker turns into an empty directory
+and a `Permission denied`). Changing a grant or a state list is an edit to
+`config.json`; rotating a key or a token is a change under `.secrets/`. Either
+way, `docker compose up -d` applies it.
 
 The container runs as uid 10001 with a **read-only root filesystem**,
 `cap_drop: ALL`, `no-new-privileges`, a `/tmp` tmpfs and no published ports. It

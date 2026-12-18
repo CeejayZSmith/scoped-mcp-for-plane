@@ -139,17 +139,6 @@ def test_the_first_secret_directory_with_the_name_wins(tmp_path: Path) -> None:
     assert resolved.plane_key("x").get_secret_value() == "first"
 
 
-def test_plane_secrets_dir_is_searched_after_run_secrets(tmp_path: Path) -> None:
-    """compose mounts .secrets at a fixed path and passes PLANE_SECRETS_DIR."""
-    mounted = tmp_path / "mounted"
-    mounted.mkdir()
-    (mounted / "coder").write_text("mounted-key\n", encoding="utf-8")
-    resolved = SecretResolver({"PLANE_SECRETS_DIR": str(mounted)})
-    assert resolved.plane_key("coder").get_secret_value() == "mounted-key"
-    assert resolved._secret_dirs[0] == Path("/run/secrets")
-    assert resolved._secret_dirs[1] == mounted
-
-
 def test_a_missing_secret_names_the_directories_it_searched(tmp_path: Path) -> None:
     secrets_dir = tmp_path / "secrets"
     secrets_dir.mkdir()

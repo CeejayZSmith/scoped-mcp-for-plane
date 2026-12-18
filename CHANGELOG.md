@@ -41,17 +41,21 @@ the withdrawn environment variables.
 
 ### Fixed
 
-- **compose could not mount the secrets the config actually asked for.**
-  `compose.yaml` listed Docker `secrets:` for `agent`/`tokens` only, so the
+- **compose declared secrets by hand, so it drifted from `config.json`.**
+  `compose.yaml` listed Docker `secrets:` for `agent`/`tokens` only, so a
   three-role config found `/run/secrets/coder` as an empty directory
-  (`Permission denied`). Secrets are now a bind-mounted `.secrets/` directory
-  read-only at `/app/.secrets`, selected by `PLANE_SECRETS_DIR`, so any set of
-  upstreams works without editing compose.
+  (`Permission denied`). `sync-secrets.sh` now rewrites compose's secret list
+  from `config.json`'s `plane_key_ref`s plus `tokens`; both setup scripts call
+  it. Secrets stay Docker `secrets:` (copied into `/run/secrets/` with the
+  container's own ownership) rather than a bind-mounted directory: a directory
+  mount keeps the host owner, which forces every host secret to be world
+  readable for uid 10001 to read it.
 - **`setup.sh` / `setup-roles.sh` left `config.json` at mode 600**, inherited
   from the script's `umask 077`. The container runs as uid 10001 and bind-mounts
   that file, so startup failed with `PermissionError: /app/config.json`. The
   scripts now `chmod 644 config.json` after writing it; it holds no secrets.
-  `.secrets/` is `711` (traversable, not listable) and its files stay `600`.
+  `.secrets/` is `700` and its files stay `600`, which is safe because the
+  container reads Docker's copy, not these files.
 
 ## 2026-12-10 — fix: `module_id` was silently ignored, and no read exposed modules
 
