@@ -349,18 +349,22 @@ configuration.
 ## Development
 
 ```bash
-uv run ruff format .
-uv run ruff check .
-uv run mypy .          # strict
-uv run pytest          # offline; no network or credentials needed
+uv sync --locked --extra dev
+uv run --extra dev ruff format --check .
+uv run --extra dev ruff check .
+uv run --extra dev mypy app
+uv run --extra dev pytest          # offline; no network or credentials needed
 ```
 
-The suite runs entirely offline against a mocked upstream. It covers the
+The default suite runs offline against a mocked upstream. It covers the
 pagination hazards (a `next_page_results` that never ends, grouped results,
 ignored query parameters), every permission and refusal, the field gates, the
 delete confirmation, and the packaging guarantees. `tests/test_packaging.py`
 holds the destructive-surface allowlist: a new delete path fails the build until
 it is reviewed and listed.
+
+To run the working tree against real Plane CE, see the optional
+[disposable Plane lab and OpenCode setup](plane-lab/README.md).
 
 ---
 
