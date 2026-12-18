@@ -2,6 +2,29 @@
 
 Dated record of decisions and changes. Newest first.
 
+## 2026-12-10 — fix: `state_id` was silently ignored on create and update
+
+Reported against the deployed server: every call moved the item to Backlog
+regardless of the state asked for, returned success, and moved `updated_at`.
+
+### Fixed
+
+- **The state field's spelling** (`app/plane/schemas.py`): create and update now
+  send both `state_id` and `state`. Plane editions disagree on which one they
+  read and silently ignore the other (NOTES.md F7).
+- **False success** (`app/services/writes.py`): a write that requested a state
+  is now checked against the state Plane returned; a mismatch is a tool error.
+  `create_work_item` re-reads the item first, since the create response does not
+  always expand `state`.
+- `create_work_item` now builds its body through `payload()`, like update, so
+  the two write paths cannot diverge again.
+
+### Tests
+
+- Body shape pinned (`tests/test_write_payloads.py`).
+- The ignored-state failure is reproduced and asserted to be an error
+  (`tests/test_write_tools.py`). 104 offline tests.
+
 ## 2026-12-09 — initial implementation
 
 Built from `PLAN.md` (status `proposed`). Ten tools, no deletion surface.

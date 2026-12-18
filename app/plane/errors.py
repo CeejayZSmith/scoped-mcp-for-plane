@@ -33,6 +33,14 @@ class NothingToUpdate(PlaneConfigError):
     """An update was requested with no fields to change."""
 
 
+class StateNotApplied(PlaneError):
+    """Plane answered success but the work item is not in the state asked for.
+
+    Plane ignores a state field it does not recognise rather than rejecting it
+    (NOTES.md F7), so the only honest check is the state in the response.
+    """
+
+
 class WriteNotAllowed(PlaneConfigError):
     """The caller's consumer profile does not permit writes."""
 

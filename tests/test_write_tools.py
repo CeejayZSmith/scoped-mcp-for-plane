@@ -100,6 +100,15 @@ class Upstream:
                     "state": {"id": STATE_TODO, "name": "Todo", "group": "unstarted"},
                 },
             )
+        if request.method == "GET" and path.endswith(f"/issues/{ISSUE}/"):
+            return httpx2.Response(
+                200,
+                json={
+                    "id": ISSUE,
+                    "name": "created",
+                    "state": {"id": STATE_TODO, "name": "Todo", "group": "unstarted"},
+                },
+            )
         return httpx2.Response(404, json={"detail": f"no route {request.method} {path}"})
 
     def transport(self) -> httpx2.MockTransport:
@@ -297,3 +306,122 @@ def test_the_whole_surface_is_ten_tools() -> None:
         "update_work_item",
         "create_comment",
     }
+
+
+# --- the state actually reaches Plane -------------------------------------------
+#
+# Plane CE reads `state_id` in the body and silently ignores `state`: HTTP 200,
+# `updated_at` moves, the state does not change (makeplane/plane-mcp-server#183).
+# Other deployments accept `state`. No single spelling works on every edition,
+# so the client sends both.
+#
+# The deeper property is that a write must not *report* a state it did not set.
+# The response is the ground truth: `Upstream.echo_state` models Plane CE by
+# echoing the item's existing state whatever the body says.
+
+
+async def test_update_work_item_sends_the_state_id_to_plane(server: GuardedServer, upstream: Upstream) -> None:
+    import json
+
+    result = await call(
+        server, "read-write", "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "state_id": STATE_TODO}
+    )
+    assert not result.is_error, result.content
+    body = json.loads(wrote(upstream)[-1].content)
+    assert body["state_id"] == STATE_TODO
+    assert body["state"] == STATE_TODO
+
+
+async def test_create_work_item_sends_the_state_id_to_plane(server: GuardedServer, upstream: Upstream) -> None:
+    import json
+
+    result = await call(
+        server, "read-write", "create_work_item", {"project_id": PROJECT, "name": "x", "state_id": STATE_TODO}
+    )
+    assert not result.is_error, result.content
+    body = json.loads(wrote(upstream)[-1].content)
+    assert body["state_id"] == STATE_TODO
+    assert body["state"] == STATE_TODO
+
+
+async def test_state_is_not_sent_when_it_was_not_asked_for(server: GuardedServer, upstream: Upstream) -> None:
+    import json
+
+    await call(server, "read-write", "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "name": "x"})
+    body = json.loads(wrote(upstream)[-1].content)
+    assert "state_id" not in body and "state" not in body
+
+
+async def test_update_reports_the_state_plane_actually_set(server: GuardedServer, upstream: Upstream) -> None:
+    result = await call(
+        server, "read-write", "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "state_id": STATE_TODO}
+    )
+    assert not result.is_error, result.content
+    assert result.structured_content is not None
+    assert result.structured_content["state"]["id"] == STATE_TODO
+
+
+async def test_a_move_that_plane_ignores_is_an_error_not_a_success(
+    server: GuardedServer, upstream: Upstream, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The response is the ground truth: a different state back means failure."""
+    import json
+
+    from app.plane.client import PlaneClient
+
+    # We do ask for Todo, but this Plane lands the item on Done regardless.
+    done = {"id": ISSUE, "name": "updated", "state": {"id": STATE_DONE, "name": "Done", "group": "completed"}}
+    original = upstream.handle
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "PATCH":
+            assert json.loads(request.content)["state_id"] == STATE_TODO
+            return httpx2.Response(200, json=done)
+        if request.method == "POST" and request.url.path.endswith("/issues/"):
+            return httpx2.Response(
+                201, json={**done, "state": {"id": STATE_TODO, "name": "Todo", "group": "unstarted"}}
+            )
+        if request.method == "GET" and request.url.path.endswith(f"/issues/{ISSUE}/"):
+            return httpx2.Response(200, json=done)
+        return await original(request)
+
+    def factory(settings: Settings, *, api_key: str, transport: Any = None) -> Any:
+        return PlaneClient(settings, api_key=api_key, transport=httpx2.MockTransport(handler))
+
+    monkeypatch.setattr("app.services.reads.PlaneClient", factory)
+    monkeypatch.setattr("app.services.writes.PlaneClient", factory)
+
+    result = await call(
+        server, "read-write", "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "state_id": STATE_TODO}
+    )
+    assert result.is_error
+    text = result.content[0].text or ""
+    assert STATE_TODO in text and STATE_DONE in text
+
+
+async def test_a_create_whose_state_did_not_stick_is_an_error(
+    server: GuardedServer, upstream: Upstream, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The create response can echo the state back; the read-back is the truth."""
+    from app.plane.client import PlaneClient
+
+    original = upstream.handle
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "POST" and request.url.path.endswith("/issues/"):
+            return httpx2.Response(201, json={"id": ISSUE, "name": "x", "state": {"id": STATE_TODO}})
+        if request.method == "GET" and request.url.path.endswith(f"/issues/{ISSUE}/"):
+            return httpx2.Response(200, json={"id": ISSUE, "name": "x", "state": {"id": STATE_DONE}})
+        return await original(request)
+
+    def factory(settings: Settings, *, api_key: str, transport: Any = None) -> Any:
+        return PlaneClient(settings, api_key=api_key, transport=httpx2.MockTransport(handler))
+
+    monkeypatch.setattr("app.services.reads.PlaneClient", factory)
+    monkeypatch.setattr("app.services.writes.PlaneClient", factory)
+
+    result = await call(
+        server, "read-write", "create_work_item", {"project_id": PROJECT, "name": "x", "state_id": STATE_TODO}
+    )
+    assert result.is_error
+    assert STATE_TODO in (result.content[0].text or "")

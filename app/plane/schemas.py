@@ -110,6 +110,21 @@ class Comment(PlaneModel):
     created_by: str | None = None
 
 
+def _state_fields(state_id: str | None) -> dict[str, Any]:
+    """The body field that sets a work item's state, spelled for every Plane.
+
+    The parameter this server takes is `state_id`, and that is what CE reads.
+    Other deployments (Cloud, and at least one CE release reported upstream)
+    read `state`, and either one silently ignores the spelling it does not
+    know: HTTP 200, `updated_at` moves, state unchanged (makeplane/plane-mcp-
+    server#183, NOTES.md F7). Sending both is the only body that works without
+    version sniffing.
+    """
+    if state_id is None:
+        return {}
+    return {"state_id": state_id, "state": state_id}
+
+
 class CreateWorkItem(BaseModel):
     """Request body for POST .../issues/."""
 
@@ -121,6 +136,11 @@ class CreateWorkItem(BaseModel):
     state_id: Uuid | None = None
     labels: list[Uuid] | None = None
     priority: Priority | None = None
+
+    def payload(self) -> dict[str, Any]:
+        body = self.model_dump(exclude_none=True, exclude={"state_id"})
+        body.update(_state_fields(self.state_id))
+        return body
 
 
 class UpdateWorkItem(BaseModel):
@@ -136,7 +156,9 @@ class UpdateWorkItem(BaseModel):
     priority: Priority | None = None
 
     def payload(self) -> dict[str, Any]:
-        return self.model_dump(exclude_none=True)
+        body = self.model_dump(exclude_none=True, exclude={"state_id"})
+        body.update(_state_fields(self.state_id))
+        return body
 
 
 class CreateComment(BaseModel):
