@@ -58,7 +58,7 @@ def patched(monkeypatch: pytest.MonkeyPatch) -> Callable[[dict[tuple[str, str], 
         # Every read of a work item now consults its module membership, so the
         # module list must always be answerable. Tests add members below.
         routes = {
-            ("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/modules/"): page([]),
+            ("GET", f"/api/v1/workspaces/demo/projects/{PROJECT}/modules/"): page([]),
             **routes,
         }
         upstream = Upstream(routes)
@@ -105,9 +105,9 @@ WORK_ITEM = {
 async def test_list_projects_is_intersected_with_the_allowlist(server: GuardedServer, patched: Any) -> None:
     patched(
         {
-            ("GET", "/api/v1/workspaces/example/projects/"): page(
+            ("GET", "/api/v1/workspaces/demo/projects/"): page(
                 [
-                    {"id": PROJECT, "name": "Home Infra", "identifier": "HOME"},
+                    {"id": PROJECT, "name": "Demo Product", "identifier": "DEMO"},
                     {"id": OTHER_PROJECT, "name": "Secret", "identifier": "SEC"},
                 ]
             )
@@ -121,11 +121,11 @@ async def test_list_projects_is_intersected_with_the_allowlist(server: GuardedSe
         reset(token)
     assert result.structured_content is not None
     names = [project["name"] for project in result.structured_content["result"]]
-    assert names == ["Home Infra"]
+    assert names == ["Demo Product"]
 
 
 async def test_list_projects_refuses_a_project_outside_the_allowlist(server: GuardedServer, patched: Any) -> None:
-    upstream = patched({("GET", f"/api/v1/workspaces/example/projects/{OTHER_PROJECT}/modules/"): page([])})
+    upstream = patched({("GET", f"/api/v1/workspaces/demo/projects/{OTHER_PROJECT}/modules/"): page([])})
     token = as_token()
     try:
         async with Client(server) as c:
@@ -147,7 +147,7 @@ async def test_list_work_items_paginates_across_pages(server: GuardedServer, pat
             return page([second])
         return page([first], cursor="100:1:0", more=True)
 
-    patched({("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/issues/"): handler})
+    patched({("GET", f"/api/v1/workspaces/demo/projects/{PROJECT}/issues/"): handler})
     token = as_token()
     try:
         async with Client(server) as c:
@@ -164,7 +164,7 @@ async def test_list_work_items_filters_state_client_side(server: GuardedServer, 
         "id": "88888888-8888-8888-8888-888888888888",
         "state": {"id": STATE_DONE, "name": "Done", "group": "completed"},
     }
-    patched({("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/issues/"): page([WORK_ITEM, other])})
+    patched({("GET", f"/api/v1/workspaces/demo/projects/{PROJECT}/issues/"): page([WORK_ITEM, other])})
     token = as_token()
     try:
         async with Client(server) as c:
@@ -178,10 +178,10 @@ async def test_list_work_items_filters_state_client_side(server: GuardedServer, 
 async def test_list_work_items_filters_module_through_module_endpoint(server: GuardedServer, patched: Any) -> None:
     upstream = patched(
         {
-            ("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/modules/"): page(
+            ("GET", f"/api/v1/workspaces/demo/projects/{PROJECT}/modules/"): page(
                 [{"id": MODULE, "name": "Q4 Hardening"}]
             ),
-            ("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/modules/{MODULE}/module-issues/"): page(
+            ("GET", f"/api/v1/workspaces/demo/projects/{PROJECT}/modules/{MODULE}/module-issues/"): page(
                 [WORK_ITEM]
             ),
         }
@@ -204,7 +204,7 @@ async def test_list_work_items_filters_module_through_module_endpoint(server: Gu
 
 async def test_list_work_items_limit_caps_results(server: GuardedServer, patched: Any) -> None:
     rows = [{**WORK_ITEM, "id": f"{i}" * 8 + "-0000-0000-0000-000000000000"} for i in range(1, 4)]
-    patched({("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/issues/"): page(rows)})
+    patched({("GET", f"/api/v1/workspaces/demo/projects/{PROJECT}/issues/"): page(rows)})
     token = as_token()
     try:
         async with Client(server) as c:
@@ -219,16 +219,16 @@ async def test_get_work_item_exposes_its_module_and_assignees(server: GuardedSer
     issue = WORK_ITEM["id"]
     patched(
         {
-            ("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/issues/{issue}/"): {
+            ("GET", f"/api/v1/workspaces/demo/projects/{PROJECT}/issues/{issue}/"): {
                 **WORK_ITEM,
-                "assignees": [{"id": "77777777-7777-7777-7777-777777777777", "display_name": "Cejay"}],
+                "assignees": [{"id": "77777777-7777-7777-7777-777777777777", "display_name": "Test User"}],
             },
-            ("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/modules/"): page(
+            ("GET", f"/api/v1/workspaces/demo/projects/{PROJECT}/modules/"): page(
                 [{"id": MODULE, "name": "Q4 Hardening"}]
             ),
             # Membership lives in the relation; Plane's list endpoint returns the
             # work items, not relation rows, so the row's own `id` is the issue.
-            ("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/modules/{MODULE}/module-issues/"): page(
+            ("GET", f"/api/v1/workspaces/demo/projects/{PROJECT}/modules/{MODULE}/module-issues/"): page(
                 [{"id": issue, "name": "Move Caddy config"}]
             ),
         }
@@ -247,7 +247,7 @@ async def test_get_work_item_exposes_its_module_and_assignees(server: GuardedSer
 
 async def test_get_work_item_with_no_module_reports_an_empty_list(server: GuardedServer, patched: Any) -> None:
     issue = WORK_ITEM["id"]
-    patched({("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/issues/{issue}/"): WORK_ITEM})
+    patched({("GET", f"/api/v1/workspaces/demo/projects/{PROJECT}/issues/{issue}/"): WORK_ITEM})
     token = as_token()
     try:
         async with Client(server) as c:
@@ -263,7 +263,7 @@ async def test_list_comments(server: GuardedServer, patched: Any) -> None:
     issue = WORK_ITEM["id"]
     patched(
         {
-            ("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/issues/{issue}/comments/"): page(
+            ("GET", f"/api/v1/workspaces/demo/projects/{PROJECT}/issues/{issue}/comments/"): page(
                 [{"id": "c1", "comment_html": "<p>hi</p>", "actor": {"id": "user-1"}}]
             )
         }
@@ -312,8 +312,8 @@ async def test_observers_see_only_the_readers(server: GuardedServer) -> None:
 async def test_list_members_returns_assignable_people(server: GuardedServer, patched: Any) -> None:
     upstream = patched(
         {
-            ("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/members/"): page(
-                [{"id": "77777777-7777-7777-7777-777777777777", "display_name": "Cejay", "email": "c@example.test"}]
+            ("GET", f"/api/v1/workspaces/demo/projects/{PROJECT}/members/"): page(
+                [{"id": "77777777-7777-7777-7777-777777777777", "display_name": "Test User", "email": "c@example.test"}]
             )
         }
     )
@@ -325,7 +325,7 @@ async def test_list_members_returns_assignable_people(server: GuardedServer, pat
         reset(token)
     assert result.structured_content is not None
     assert result.structured_content["result"] == [
-        {"id": "77777777-7777-7777-7777-777777777777", "display_name": "Cejay", "email": "c@example.test"}
+        {"id": "77777777-7777-7777-7777-777777777777", "display_name": "Test User", "email": "c@example.test"}
     ]
     assert len(upstream.requests) == 1
 
@@ -348,7 +348,7 @@ async def test_list_archived_work_items_uses_the_archive_collection(server: Guar
         "state": {"id": STATE_DONE, "name": "Done", "group": "completed"},
         "archived_at": "2026-12-10",
     }
-    upstream = patched({("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/archived-issues/"): page([archived])})
+    upstream = patched({("GET", f"/api/v1/workspaces/demo/projects/{PROJECT}/archived-issues/"): page([archived])})
     token = as_token()
     try:
         async with Client(server) as c:

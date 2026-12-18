@@ -13,12 +13,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from conftest import PROJECT
 
 from app.config import ConfigError, Settings, load_config_file, load_settings
 from app.secrets import SecretError, SecretResolver
 
-PROJECT = "11111111-1111-4111-8111-111111111111"
-OTHER_PROJECT = "aaaaaaaa-0000-0000-0000-000000000000"
 TOKEN = "tok_" + "a" * 40
 
 
@@ -55,7 +54,7 @@ def resolver(tmp_path: Path, environ: dict[str, str]) -> SecretResolver:
 def test_a_missing_file_falls_back_to_defaults(tmp_path: Path) -> None:
     config = load_config_file(tmp_path / "absent.json", environ={})
     assert "default" in config.upstreams
-    assert config.plane.url == "http://plane.example.com:80"
+    assert config.plane.url.endswith(".invalid")
 
 
 def test_the_config_path_can_come_from_the_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

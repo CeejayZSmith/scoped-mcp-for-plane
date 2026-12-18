@@ -16,6 +16,7 @@ import sys
 from typing import Any
 
 import pytest
+from conftest import PROJECT
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -157,7 +158,7 @@ async def test_importing_the_app_writes_nothing_outside_tmp(monkeypatch: pytest.
     from app.config import Settings, Token, Upstream
     from app.main import create_app
 
-    project = "11111111-1111-4111-8111-111111111111"
+    project = PROJECT
     settings = Settings(
         upstreams={"default": Upstream(plane_key=SecretStr("k"), states=["*"])},
         tokens={"tok_" + "a" * 40: Token(name="owui", grant="maintainer", projects=[project])},

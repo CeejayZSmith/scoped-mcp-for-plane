@@ -64,6 +64,9 @@ def build_settings(
             AGENT_TOKEN: token_entry("readonly-agent", grant=None, permissions=AGENT_PERMISSIONS),
         }
     )
+    fields.setdefault("plane_base_url", "https://api.example.test")
+    fields.setdefault("plane_host_header", "tenant.example.test")
+    fields.setdefault("plane_workspace_slug", "demo")
     return Settings(
         upstreams=upstreams if upstreams is not None else {"default": upstream()},
         tokens={bearer: Token.model_validate(entry) for bearer, entry in token_map.items()},

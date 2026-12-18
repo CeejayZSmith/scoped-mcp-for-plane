@@ -310,8 +310,8 @@ class Token(BaseModel):
 
 DEFAULT_CONFIG_FILE = Path("config.json")
 # The quick-start setup writes here; a missing file falls back to these values.
-_DEFAULT_PLANE_URL = "http://plane.example.com:80"
-_DEFAULT_HOST_HEADER = "plane.example.com"
+_DEFAULT_PLANE_URL = "https://plane.invalid"
+_DEFAULT_HOST_HEADER = "plane.invalid"
 _DEFAULT_WORKSPACE_SLUG = "example"
 _DEFAULT_MCP_HOSTS = ["plane-mcp", "plane-mcp:*"]
 _DEFAULT_AGENT_STATES = ["Backlog", "Todo", "In Progress"]

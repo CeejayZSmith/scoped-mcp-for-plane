@@ -152,7 +152,7 @@ be reviewed and versioned without leaking a Plane key or a bearer token, and
 ### Quick start
 
 ```bash
-PLANE_API_KEY=... PLANE_PROJECT_ID=<uuid> PLANE_URL=https://plane.example.com ./setup.sh
+PLANE_URL=https://plane.example.com PLANE_WORKSPACE_SLUG=example ./setup.sh
 docker compose up -d
 ```
 
@@ -166,7 +166,7 @@ client and use it. Lose it, and rerun `./setup.sh`.
 
 ```json
 {
-  "plane": { "url": "http://plane.example.com:80", "host_header": "plane.example.com", "workspace_slug": "example" },
+  "plane": { "url": "https://plane.example.com", "host_header": "plane.example.com", "workspace_slug": "example" },
   "mcp_allowed_hosts": ["plane-mcp", "plane-mcp:*"],
   "log_level": "INFO",
   "upstreams": {
@@ -181,7 +181,7 @@ client and use it. Lose it, and rerun `./setup.sh`.
 
 | Field | Required | Meaning |
 |---|---|---|
-| `plane.url`, `plane.host_header`, `plane.workspace_slug` | no | Where Plane is |
+| `plane.url`, `plane.host_header`, `plane.workspace_slug` | set these | Plane origin, proxy host and workspace. Set `PLANE_HOST_HEADER` during setup for a host override. |
 | `mcp_allowed_hosts` | no | Accepted `Host` values (421 otherwise) |
 | `log_level` | no | `INFO` |
 | `upstreams.<name>.plane_key_ref` | yes | The secret name holding this upstream's Plane key |

@@ -62,7 +62,8 @@ async def test_host_header_and_api_key_are_sent() -> None:
     await plane.list_projects()
     await plane.aclose()
     request = recorder.requests[0]
-    assert request.headers["host"] == "plane.example.com"
+    assert request.url.host == "api.example.test"
+    assert request.headers["host"] == "tenant.example.test"
     assert request.headers["x-api-key"] == "plane-key-owui"
 
 
@@ -71,7 +72,7 @@ async def test_path_uses_the_single_documented_spelling() -> None:
     await plane.list_projects()
     await plane.aclose()
     assert PROJECTS == "/projects/"
-    assert recorder.requests[0].url.path == "/api/v1/workspaces/example/projects/"
+    assert recorder.requests[0].url.path == "/api/v1/workspaces/demo/projects/"
 
 
 async def test_work_items_path() -> None:
@@ -79,7 +80,7 @@ async def test_work_items_path() -> None:
     await plane.list_work_items(PROJECT)
     await plane.aclose()
     assert WORK_ITEMS == "/projects/{project_id}/issues/"
-    assert recorder.requests[0].url.path == f"/api/v1/workspaces/example/projects/{PROJECT}/issues/"
+    assert recorder.requests[0].url.path == f"/api/v1/workspaces/demo/projects/{PROJECT}/issues/"
 
 
 async def test_list_follows_cursors_over_the_wire() -> None:
