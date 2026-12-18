@@ -28,6 +28,7 @@ Two namespaces exist:
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
@@ -36,6 +37,7 @@ from pydantic import SecretStr
 __all__ = [
     "SecretError",
     "SecretResolver",
+    "secret_name",
 ]
 
 
@@ -46,6 +48,12 @@ class SecretError(RuntimeError):
 DEFAULT_SECRET_DIR = Path("/run/secrets")
 LOCAL_SECRET_DIR = Path(".secrets")
 TOKENS_FILE = "tokens"
+
+
+def secret_name(ref: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", ref):
+        raise SecretError("use a simple secret reference (letters, digits, underscore, dot or hyphen)")
+    return ref
 
 
 class SecretResolver:
@@ -93,6 +101,9 @@ class SecretResolver:
 
     def plane_key(self, ref: str) -> SecretStr:
         """The Plane API key for an upstream, by config reference."""
+        secret_name(ref)
+        if ref.lower() == TOKENS_FILE:
+            raise SecretError("the tokens file is reserved for MCP credentials")
         var = f"PLANE_KEY__{_env_safe(ref)}"
         sources: list[tuple[str, Callable[[], str | None]]] = [(var, lambda: self._from_env(var))]
         if ref == "default":
@@ -136,6 +147,7 @@ class SecretResolver:
         The environment name is not derived: `ref` names the variable directly,
         so `token_ref: "open-webui"` reads `MCP_TOKEN__open-webui`.
         """
+        secret_name(ref)
         tokens = self.tokens()
         value = tokens.get(ref)
         if value is None:
@@ -156,7 +168,10 @@ class SecretResolver:
                 ref, sep, value = stripped.partition("=")
                 if not sep or not ref.strip():
                     raise SecretError(f"{path}:{line_number}: expected 'ref=value'")
-                found[ref.strip()] = value.strip()
+                name = secret_name(ref.strip())
+                if name in found:
+                    raise SecretError(f"{path}:{line_number}: duplicate token reference")
+                found[name] = value.strip()
         return found
 
 

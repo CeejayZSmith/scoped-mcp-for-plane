@@ -5,9 +5,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import os
-import secrets
 import sys
-import tempfile
 import warnings
 from pathlib import Path
 from typing import Any
@@ -15,15 +13,12 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
-from app.config import GRANTS, ConfigError, ConfigFile, GrantName, PlaneConfig, load_settings
-from app.secrets import SecretResolver
+from app.config import GRANTS, ConfigError, ConfigFile, GrantName, PlaneConfig
+from app.installation import SetupError, apply_policy, exclusive, publish, recover, require_empty, rotate
+from app.secrets import SecretError
 
 DEFAULT_STATES = ["Backlog", "Todo", "In Progress"]
 ROLES = ("coder", "reviewer", "pm")
-
-
-class SetupError(Exception):
-    """An operator-correctable input or installation error."""
 
 
 class SetupInput(BaseModel):
@@ -110,40 +105,30 @@ def policy(data: SetupInput, *, roles: bool, all_projects: bool) -> ConfigFile:
     return ConfigFile.model_validate({"plane": data.plane, "upstreams": upstreams, "tokens": tokens})
 
 
-def _write(path: Path, text: str) -> None:
-    with path.open("x", encoding="utf-8") as file:
-        file.write(text)
-        os.fchmod(file.fileno(), 0o640)
-
-
-def validate(directory: Path) -> None:
-    # Match startup, without accidentally satisfying missing inputs from the host.
-    resolver = SecretResolver({}, secret_dirs=(directory / ".secrets",))
-    load_settings(directory / "config.json", environ={}, resolver=resolver)
-
-
 def install(root: Path, data: SetupInput, *, roles: bool = False, all_projects: bool = False) -> None:
     config = policy(data, roles=roles, all_projects=all_projects)
-    if any(os.path.lexists(root / name) for name in ("config.json", ".secrets")):
-        raise SetupError("existing or partial installation; keep both files and review the setup guide")
-    with tempfile.TemporaryDirectory(dir=root, prefix=".plane-setup-") as tmp:
-        stage = Path(tmp)
-        store = stage / ".secrets"
-        store.mkdir(mode=0o700)
-        for name, key in data.keys.items():
-            value = key.get_secret_value().strip()
-            if not value or not value.isascii() or not value.isprintable():
-                raise SetupError("expected a non-empty, single-line Plane key")
-            _write(store / name, value + "\n")
-        _write(
-            store / "tokens",
-            "".join(f"{entry.token_ref}={secrets.token_urlsafe(32)}\n" for entry in config.tokens.values()),
+    publish(root, config, data.keys)
+
+
+def _run(root: Path, args: argparse.Namespace) -> None:
+    if args.recover:
+        recover(root)
+    elif args.apply_policy:
+        apply_policy(root, sys.stdin.read())
+    elif args.rotate_token is not None:
+        rotate(root, args.rotate_token)
+    elif args.rotate_key is not None:
+        rotate(root, args.rotate_key, new_key=_secret("Replacement Plane API key: "))
+    else:
+        require_empty(root)
+        data = (
+            SetupInput.model_validate_json(sys.stdin.buffer.read())
+            if args.json
+            else wizard(args.roles, args.all_projects)
         )
-        _write(stage / "config.json", config.model_dump_json(indent=2, exclude_none=True) + "\n")
-        validate(stage)
-        store.chmod(0o750)
-        store.rename(root / ".secrets")
-        (stage / "config.json").rename(root / "config.json")
+        install(root, data, roles=args.roles, all_projects=args.all_projects)
+        return
+    print("Validated update. Run docker compose up -d --force-recreate --wait plane-mcp")
 
 
 def main(root: Path, argv: list[str] | None = None) -> int:
@@ -151,13 +136,18 @@ def main(root: Path, argv: list[str] | None = None) -> int:
     parser.add_argument("--roles", action="store_true", help="create the coder, reviewer and PM preset")
     parser.add_argument("--all-projects", action="store_true", help="explicitly opt in to every visible project")
     parser.add_argument("--json", action="store_true", help="read setup JSON from standard input")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--recover", action="store_true", help="finish an interrupted initial publish")
+    actions.add_argument("--apply-policy", action="store_true", help="validate and replace config.json from stdin")
+    actions.add_argument("--rotate-token", metavar="REF", help="replace one client bearer")
+    actions.add_argument("--rotate-key", metavar="REF", help="prompt for a replacement Plane key")
     args = parser.parse_args(argv)
+    updating = args.recover or args.apply_policy or args.rotate_token is not None or args.rotate_key is not None
+    if updating and (args.roles or args.all_projects or args.json):
+        parser.error("installation options cannot be combined with an update")
     try:
-        if args.json:
-            data = SetupInput.model_validate_json(sys.stdin.buffer.read())
-        else:
-            data = wizard(args.roles, args.all_projects)
-        install(root, data, roles=args.roles, all_projects=args.all_projects)
+        with exclusive(root):
+            _run(root, args)
     except (KeyboardInterrupt, EOFError, getpass.GetPassWarning):
         print("Setup cancelled. Use an interactive terminal or --json with redirected input.", file=sys.stderr)
         return 1
@@ -168,14 +158,18 @@ def main(root: Path, argv: list[str] | None = None) -> int:
         )
         print(f"Invalid setup fields: {fields}. Check the setup guide.", file=sys.stderr)
         return 1
-    except (SetupError, ConfigError) as exc:
+    except SetupError as exc:
         print(f"Setup failed: {exc}", file=sys.stderr)
+        return 1
+    except (ConfigError, SecretError, UnicodeError):
+        print("Invalid policy or secret. Check references, grants, states and credentials.", file=sys.stderr)
         return 1
     except OSError:
         print("Cannot write setup files. Check checkout ownership and permissions.", file=sys.stderr)
         return 1
-    print("Validated config.json. Copy only your client's value from .secrets/tokens into its Bearer field.")
-    print("Run docker compose up -d --wait plane-mcp, then connect at http://127.0.0.1:8000/mcp")
+    if not updating:
+        print("Validated config.json. Copy only your client's value from .secrets/tokens into its Bearer field.")
+        print("Run docker compose up -d --wait plane-mcp, then connect at http://127.0.0.1:8000/mcp")
     return 0
 
 

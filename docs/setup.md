@@ -52,3 +52,32 @@ docker compose run --rm --build -T setup --json < /private/setup.json
 
 With `--roles`, omit `grant` and use `coder`, `reviewer` and `pm` as the names
 in `keys` and optional `states`. A project of `"*"` also requires `--all-projects`.
+
+## Changes and recovery
+
+Running setup again refuses to replace an existing or partial installation.
+Back up `config.json` and `.secrets/` together privately. For a file-backed
+installation, choose **one** operation, then recreate the service:
+
+```sh
+docker compose run --rm setup --rotate-token client
+docker compose run --rm setup --rotate-key default
+docker compose run --rm -T setup --apply-policy < /private/revised-config.json
+```
+
+Use the exact `token_ref` or `plane_key_ref` in your policy. Token rotation
+updates just that line in `.secrets/tokens`; key rotation prompts for the new
+Plane key and affects everyone sharing it. `--apply-policy` takes a **complete**
+replacement policy, validates it against existing secrets and keeps those files.
+
+```sh
+docker compose up -d --force-recreate --wait plane-mcp
+```
+
+Check a retained client and confirm a replaced bearer gets HTTP 401.
+After an interruption, if `.secrets/.pending-policy` exists and `config.json`
+is absent, `docker compose run --rm setup --recover` validates and finishes
+the first install. If neither output exists, retry setup. Otherwise check the
+current files before retrying a rotation; restore the matching backup pair if
+incomplete. Once no setup is running, remove any abandoned `.plane-setup-*`
+staging directories privately; they may contain secrets.

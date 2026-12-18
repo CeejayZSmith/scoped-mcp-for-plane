@@ -505,6 +505,8 @@ def _resolve(config: ConfigFile, resolver: SecretResolver) -> Settings:
         except SecretError as exc:
             raise ConfigError(str(exc)) from exc
         value = bearer.get_secret_value()
+        if value in tokens:
+            raise ConfigError("duplicate bearer credential; use a distinct token for each client")
         tokens[value] = Token(
             name=entry.name,
             grant=entry.grant,

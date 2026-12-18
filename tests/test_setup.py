@@ -10,7 +10,7 @@ from conftest import PROJECT
 from mcp_http import initialize, tool_names
 from starlette.testclient import TestClient
 
-from app import setup
+from app import installation, setup
 from app.config import Settings, load_settings
 from app.main import create_app
 from app.secrets import SecretResolver
@@ -91,3 +91,100 @@ def test_invalid_input_writes_nothing(
     assert not list(tmp_path.iterdir())
     output = capsys.readouterr()
     assert KEY not in output.out + output.err
+
+
+def snapshot(root: Path) -> dict[Path, bytes]:
+    return {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+
+def test_rerun_or_cancellation_preserves_installation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert scripted(tmp_path, monkeypatch) == 0
+    before = snapshot(tmp_path)
+    assert scripted(tmp_path, monkeypatch, grant="maintainer") == 1
+    with installation.exclusive(tmp_path):
+        assert setup.main(tmp_path, ["--rotate-token", "client"]) == 1
+
+    def cancel(_: str) -> str:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("getpass.getpass", cancel)
+    assert setup.main(tmp_path, ["--rotate-key", "default"]) == 1
+    assert setup.main(tmp_path, ["--rotate-token", "unknown"]) == 1
+    assert snapshot(tmp_path) == before
+    assert loaded(tmp_path).token_names() == ["client"]
+
+
+def test_interrupted_first_install_recovers_without_regenerating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert scripted(tmp_path, monkeypatch) == 0
+    before = snapshot(tmp_path)
+    (tmp_path / "config.json").rename(tmp_path / ".secrets" / installation.PENDING)
+    assert scripted(tmp_path, monkeypatch) == 1
+    assert setup.main(tmp_path, ["--recover"]) == 0
+    assert snapshot(tmp_path) == before
+    assert setup.main(tmp_path, ["--recover"]) == 1
+    assert loaded(tmp_path).token_names() == ["client"]
+
+
+def test_failed_publish_can_be_retried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    real = Path.rename
+
+    def fail_policy(path: Path, target: Path) -> Path:
+        if target.name == "config.json":
+            raise OSError("disk failure")
+        return real(path, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", fail_policy)
+        assert scripted(tmp_path, patch) == 1
+    assert not list(tmp_path.iterdir())
+    assert scripted(tmp_path, monkeypatch) == 0
+
+
+def test_failed_rotation_and_invalid_policy_preserve_deployment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert scripted(tmp_path, monkeypatch) == 0
+    before = snapshot(tmp_path)
+    invalid = json.loads((tmp_path / "config.json").read_text())
+    invalid["tokens"]["client"]["token_ref"] = "missing"
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(invalid)))
+    assert setup.main(tmp_path, ["--apply-policy"]) == 1
+
+    def fail_replace(*_: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    assert setup.main(tmp_path, ["--rotate-token", "client"]) == 1
+    assert snapshot(tmp_path) == before
+    assert loaded(tmp_path).token_names() == ["client"]
+
+
+def test_targeted_rotation_and_policy_reload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    keys = {"coder": "one", "reviewer": "two", "pm": "three"}
+    assert scripted(tmp_path, monkeypatch, "--roles", keys=keys, states={"coder": ["Testing"]}) == 0
+    policy = tmp_path / "config.json"
+    updated = json.loads(policy.read_text())
+    updated["tokens"]["coder-agent-b"]["grant"] = "observer"
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(updated)))
+    assert setup.main(tmp_path, ["--apply-policy"]) == 0
+    before = snapshot(tmp_path)
+    original = {token.name: value for value, token in loaded(tmp_path).tokens.items()}
+    assert setup.main(tmp_path, ["--rotate-token", "coder-agent-a"]) == 0
+    fresh = loaded(tmp_path)
+    current = {token.name: value for value, token in fresh.tokens.items()}
+    assert {ref for ref in current if current[ref] != original[ref]} == {"coder-agent-a"}
+    with TestClient(create_app(fresh), base_url="http://localhost:8000") as client:
+        old = client.post("/mcp", headers={"authorization": f"Bearer {original['coder-agent-a']}"})
+        assert old.status_code == 401
+        for ref, value in current.items():
+            _, headers = initialize(client, value)
+            assert ("create_work_item" in tool_names(client, headers)) == (ref in {"coder-agent-a", "open-webui-pm"})
+    assert fresh.upstreams["coder"].states == ["Testing"]
+    assert {key for key, value in snapshot(tmp_path).items() if value != before[key]} == {Path(".secrets/tokens")}
+    before = snapshot(tmp_path)
+    monkeypatch.setattr("getpass.getpass", lambda _: "replacement")
+    assert setup.main(tmp_path, ["--rotate-key", "coder"]) == 0
+    assert loaded(tmp_path).upstreams["coder"].plane_key.get_secret_value() == "replacement"
+    assert {key for key, value in snapshot(tmp_path).items() if value != before[key]} == {Path(".secrets/coder")}
