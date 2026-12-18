@@ -34,4 +34,3 @@ config.json.*
 setup-input*.json
 credentials*.json
 compose.*.local.y*ml
-plane-lab/.state/

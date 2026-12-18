@@ -320,7 +320,7 @@ delete confirmation, and startup. Permission tests check the tool catalogue
 and the exact upstream mutations allowed for each tool.
 
 To run the working tree against real Plane CE, see the optional
-[disposable Plane lab and OpenCode setup](plane-lab/README.md).
+[disposable Plane lab setup and controls](plane-lab/README.md).
 
 ---
 
