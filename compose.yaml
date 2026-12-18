@@ -4,7 +4,7 @@ services:
   plane-mcp:
     build:
       context: .
-    image: plane-mcp:0.1.0
+    image: plane-mcp:0.2.0
     container_name: plane-mcp
     restart: unless-stopped
     env_file: [.env]

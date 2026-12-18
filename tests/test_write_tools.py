@@ -20,13 +20,6 @@ from app.config import Settings, Token
 from app.mcp.server import GuardedServer
 from app.mcp.tools.registry import register_tools
 
-
-def consumer(profile: str = "read-write", projects: list[str] | None = None) -> Token:
-    """`read-write` is shorthand for the maintainer grant; `read-only` for an observer."""
-    grant = "maintainer" if profile == "read-write" else "observer"
-    return Token.model_validate({"name": "open-webui", "grant": grant, "projects": projects or [PROJECT]})
-
-
 STATES = [
     {"id": STATE_TODO, "name": "Todo", "group": "unstarted"},
     {"id": STATE_DONE, "name": "Done", "group": "completed"},
@@ -100,12 +93,12 @@ async def server() -> AsyncIterator[GuardedServer]:
     yield s
 
 
-def as_consumer(profile: str = "read-write") -> Any:
-    return auth._current_token.set(consumer(profile))
+def as_grant(grant: str = "maintainer") -> Any:
+    return auth._current_token.set(Token.model_validate({"name": "test", "grant": grant, "projects": [PROJECT]}))
 
 
-async def call(server: GuardedServer, profile: str, name: str, args: dict[str, Any]) -> Any:
-    token = as_consumer(profile)
+async def call(server: GuardedServer, grant: str, name: str, args: dict[str, Any]) -> Any:
+    token = as_grant(grant)
     try:
         async with Client(server) as c:
             return await c.call_tool(name, args)
@@ -123,7 +116,7 @@ def wrote(upstream: Upstream) -> list[httpx2.Request]:
 async def test_create_with_a_completed_state_is_refused_before_plane(server: GuardedServer, upstream: Upstream) -> None:
     result = await call(
         server,
-        "read-write",
+        "maintainer",
         "create_work_item",
         {"project_id": PROJECT, "name": "x", "state_id": STATE_DONE},
     )
@@ -135,7 +128,7 @@ async def test_create_with_a_completed_state_is_refused_before_plane(server: Gua
 async def test_update_to_a_completed_state_is_refused(server: GuardedServer, upstream: Upstream) -> None:
     result = await call(
         server,
-        "read-write",
+        "maintainer",
         "update_work_item",
         {"project_id": PROJECT, "issue_id": ISSUE, "state_id": STATE_DONE},
     )
@@ -147,7 +140,7 @@ async def test_update_to_a_completed_state_is_refused(server: GuardedServer, ups
 async def test_unknown_state_is_refused(server: GuardedServer, upstream: Upstream) -> None:
     result = await call(
         server,
-        "read-write",
+        "maintainer",
         "update_work_item",
         {"project_id": PROJECT, "issue_id": ISSUE, "state_id": "99999999-9999-9999-9999-999999999999"},
     )
@@ -158,8 +151,8 @@ async def test_unknown_state_is_refused(server: GuardedServer, upstream: Upstrea
 # --- profiles ------------------------------------------------------------------
 
 
-async def test_read_only_consumer_does_not_see_writers(server: GuardedServer) -> None:
-    token = as_consumer("read-only")
+async def test_an_observer_does_not_see_writers(server: GuardedServer) -> None:
+    token = as_grant("observer")
     try:
         async with Client(server) as c:
             names = {tool.name for tool in (await c.list_tools()).tools}
@@ -171,14 +164,14 @@ async def test_read_only_consumer_does_not_see_writers(server: GuardedServer) ->
 async def test_a_token_without_the_permission_cannot_call_a_writer_by_name(
     server: GuardedServer, upstream: Upstream
 ) -> None:
-    result = await call(server, "read-only", "create_work_item", {"project_id": PROJECT, "name": "sneaky"})
+    result = await call(server, "observer", "create_work_item", {"project_id": PROJECT, "name": "sneaky"})
     assert result.is_error
     assert "not available" in (result.content[0].text or "")
     assert wrote(upstream) == []
 
 
 async def test_write_to_a_project_outside_the_allowlist_is_refused(server: GuardedServer, upstream: Upstream) -> None:
-    result = await call(server, "read-write", "create_work_item", {"project_id": OTHER_PROJECT, "name": "x"})
+    result = await call(server, "maintainer", "create_work_item", {"project_id": OTHER_PROJECT, "name": "x"})
     assert result.is_error
     assert wrote(upstream) == []
 
@@ -189,7 +182,7 @@ async def test_write_to_a_project_outside_the_allowlist_is_refused(server: Guard
 async def test_create_work_item_happy_path(server: GuardedServer, upstream: Upstream) -> None:
     result = await call(
         server,
-        "read-write",
+        "maintainer",
         "create_work_item",
         {"project_id": PROJECT, "name": "Switch to Caddy", "state_id": STATE_TODO, "priority": "high"},
     )
@@ -205,7 +198,7 @@ async def test_update_work_item_sends_only_supplied_fields(server: GuardedServer
     import json
 
     result = await call(
-        server, "read-write", "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "name": "renamed"}
+        server, "maintainer", "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "name": "renamed"}
     )
     assert not result.is_error, result.content
     body = json.loads(wrote(upstream)[0].content)
@@ -213,7 +206,7 @@ async def test_update_work_item_sends_only_supplied_fields(server: GuardedServer
 
 
 async def test_update_with_nothing_to_change_is_refused(server: GuardedServer, upstream: Upstream) -> None:
-    result = await call(server, "read-write", "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE})
+    result = await call(server, "maintainer", "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE})
     assert result.is_error
     assert wrote(upstream) == []
 
@@ -221,7 +214,7 @@ async def test_update_with_nothing_to_change_is_refused(server: GuardedServer, u
 async def test_create_comment_happy_path(server: GuardedServer, upstream: Upstream) -> None:
     result = await call(
         server,
-        "read-write",
+        "maintainer",
         "create_comment",
         {"project_id": PROJECT, "issue_id": ISSUE, "comment_html": "<p>done, evidence: logs</p>"},
     )
@@ -231,7 +224,7 @@ async def test_create_comment_happy_path(server: GuardedServer, upstream: Upstre
 
 
 async def test_all_writers_are_marked_non_read_only(server: GuardedServer) -> None:
-    token = as_consumer("read-write")
+    token = as_grant("maintainer")
     try:
         async with Client(server) as c:
             tools = {tool.name: tool for tool in (await c.list_tools()).tools}
@@ -252,7 +245,7 @@ def test_the_whole_surface_is_the_registered_tools() -> None:
 
     s = GuardedServer("plane-mcp", settings=settings())
     register_tools(s, settings())
-    token = as_consumer("read-write")
+    token = as_grant("maintainer")
     try:
 
         async def _names() -> set[str]:
@@ -266,7 +259,7 @@ def test_the_whole_surface_is_the_registered_tools() -> None:
 
 
 async def test_the_delete_tool_is_marked_destructive(server: GuardedServer) -> None:
-    token = as_consumer("read-write")
+    token = as_grant("maintainer")
     try:
         async with Client(server) as c:
             tools = {tool.name: tool for tool in (await c.list_tools()).tools}
@@ -294,7 +287,7 @@ async def test_update_work_item_sends_the_state_id_to_plane(server: GuardedServe
     import json
 
     result = await call(
-        server, "read-write", "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "state_id": STATE_TODO}
+        server, "maintainer", "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "state_id": STATE_TODO}
     )
     assert not result.is_error, result.content
     body = json.loads(wrote(upstream)[-1].content)
@@ -306,7 +299,7 @@ async def test_create_work_item_sends_the_state_id_to_plane(server: GuardedServe
     import json
 
     result = await call(
-        server, "read-write", "create_work_item", {"project_id": PROJECT, "name": "x", "state_id": STATE_TODO}
+        server, "maintainer", "create_work_item", {"project_id": PROJECT, "name": "x", "state_id": STATE_TODO}
     )
     assert not result.is_error, result.content
     body = json.loads(wrote(upstream)[-1].content)
@@ -317,14 +310,14 @@ async def test_create_work_item_sends_the_state_id_to_plane(server: GuardedServe
 async def test_state_is_not_sent_when_it_was_not_asked_for(server: GuardedServer, upstream: Upstream) -> None:
     import json
 
-    await call(server, "read-write", "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "name": "x"})
+    await call(server, "maintainer", "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "name": "x"})
     body = json.loads(wrote(upstream)[-1].content)
     assert "state_id" not in body and "state" not in body
 
 
 async def test_update_reports_the_state_plane_actually_set(server: GuardedServer, upstream: Upstream) -> None:
     result = await call(
-        server, "read-write", "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "state_id": STATE_TODO}
+        server, "maintainer", "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "state_id": STATE_TODO}
     )
     assert not result.is_error, result.content
     assert result.structured_content is not None
@@ -362,7 +355,7 @@ async def test_a_move_that_plane_ignores_is_an_error_not_a_success(
     monkeypatch.setattr("app.services.writes.PlaneClient", factory)
 
     result = await call(
-        server, "read-write", "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "state_id": STATE_TODO}
+        server, "maintainer", "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "state_id": STATE_TODO}
     )
     assert result.is_error
     text = result.content[0].text or ""
@@ -391,7 +384,7 @@ async def test_a_create_whose_state_did_not_stick_is_an_error(
     monkeypatch.setattr("app.services.writes.PlaneClient", factory)
 
     result = await call(
-        server, "read-write", "create_work_item", {"project_id": PROJECT, "name": "x", "state_id": STATE_TODO}
+        server, "maintainer", "create_work_item", {"project_id": PROJECT, "name": "x", "state_id": STATE_TODO}
     )
     assert result.is_error
     assert STATE_TODO in (result.content[0].text or "")

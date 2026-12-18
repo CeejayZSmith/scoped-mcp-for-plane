@@ -1,7 +1,7 @@
 [project]
 name = "plane-mcp"
-version = "0.1.0"
-description = "MCP server for Plane Community Edition: a scoped, auditable path to Plane for LLM clients."
+version = "0.2.0"
+description = "MCP server for Plane Community Edition: per-token permissions over a scoped, auditable path to Plane."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"

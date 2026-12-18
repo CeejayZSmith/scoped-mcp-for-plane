@@ -11,7 +11,7 @@ import app
 
 
 def test_version_is_declared() -> None:
-    assert app.__version__ == "0.1.0"
+    assert app.__version__ == "0.2.0"
 
 
 def test_configuration_aborts_on_a_missing_allowlist(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

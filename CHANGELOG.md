@@ -2,6 +2,50 @@
 
 Dated record of decisions and changes. Newest first.
 
+## 2026-12-10 — per-token permissions replace consumer profiles
+
+The server is rebuilt around tokens and permissions. Nothing is public yet, so
+this is a hard break rather than a migration.
+
+### Changed
+
+- **Configuration** (`app/config.py`): `PLANE_CONSUMERS` (`{token: {profile,
+  plane_key, projects}}`) is replaced by `PLANE_TOKENS`
+  (`{upstreams, tokens}`). A token names exactly one of a `grant` or a
+  `permissions` list, never both. The old shape is refused with an explicit
+  error.
+- **Upstreams**: a Plane key lives on a named upstream; several tokens may share
+  one. `forbidden_state_groups` moved from a global setting to each upstream.
+- **Permissions**: flat and explicit. A tool a token lacks is not listed and is
+  refused by name; a field it lacks (`state_id`, `priority`, `label_ids`,
+  `module_id`, `assignee_ids`) is refused before Plane is called. The dispatcher
+  refuses any tool missing from `TOOL_PERMISSIONS`.
+- **Grants**: `observer`, `commenter`, `planner` (create + assign, cannot move to
+  In Progress), `developer`, `reviewer` (may complete and archive), `maintainer`
+  (may delete).
+
+### Added
+
+- `state:set-completed`, on top of the upstream's `forbidden_state_groups`, so a
+  reviewer token can close work while the default keeps agents out of Done.
+- Tools: `list_members`, `list_archived_work_items`, `archive_work_item`,
+  `restore_archived_work_item`, and `delete_work_item` (`work_item:delete`).
+- `assignee_ids` on `create_work_item` and `update_work_item` (`work_item:assign`).
+- A delete confirms the item is gone by re-reading it; a delete Plane accepted
+  but that did not take is an error (`DeleteNotConfirmed`).
+
+### Removed
+
+- The "nothing can be deleted" guarantee. Its replacement is the permission
+  model plus the destructive-surface allowlist in `tests/test_packaging.py`,
+  which fails the build for any new delete path.
+
+### Verified
+
+- Plane CE has no purge endpoint and no un-delete endpoint; `DELETE` is a soft
+  delete that no API call reverses, and CE archives only completed or cancelled
+  items (NOTES.md F8).
+
 ## 2026-12-10 — fix: `state_id` was silently ignored on create and update
 
 Reported against the deployed server: every call moved the item to Backlog

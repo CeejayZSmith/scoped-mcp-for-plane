@@ -286,7 +286,7 @@ async def test_a_planner_can_assign_a_new_work_item(server: GuardedServer, plane
         {"project_id": PROJECT, "name": "File the outage", "assignee_ids": [MEMBER]},
     )
     assert not result.is_error, result.content
-    sent = json.loads([request for request in plane.requests if request.method == "POST"][0].content)
+    sent = json.loads(next(request for request in plane.requests if request.method == "POST").content)
     assert sent["assignees"] == [MEMBER]
 
 
@@ -299,5 +299,5 @@ async def test_assignment_reaches_plane_on_update(server: GuardedServer, plane: 
         {"project_id": PROJECT, "issue_id": ISSUE, "assignee_ids": [MEMBER]},
     )
     assert not result.is_error, result.content
-    patch = [request for request in plane.requests if request.method == "PATCH"][0]
+    patch = next(request for request in plane.requests if request.method == "PATCH")
     assert json.loads(patch.content) == {"assignees": [MEMBER]}

@@ -154,7 +154,7 @@ async def test_restore_deletes_the_archive_route(server: GuardedServer, upstream
     )
     assert not result.is_error, result.content
     assert upstream.methods() == ["DELETE", "GET"]
-    block = [request for request in upstream.requests if request.method == "DELETE"][0]
+    block = next(request for request in upstream.requests if request.method == "DELETE")
     assert block.url.path.endswith(f"/issues/{ISSUE}/archive/")
 
 
