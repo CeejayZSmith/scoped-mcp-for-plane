@@ -9,7 +9,7 @@ docker compose up -d --wait scoped-mcp-for-plane
 docker compose exec scoped-mcp-for-plane python -m app.check
 ```
 
-- **Origin:** `https://api.plane.so` or your [self-hosted origin](deployment.md#plane-connection).
+- **Origin:** `https://api.plane.so` or your self-hosted origin
 - **Workspace and project:** in `/team-1/projects/<uuid>/…`, use `team-1` and the UUID.
 - **Grant:** `observer` reads only. Choose `developer` for scoped writes without completion or deletion.
 - **States:** enter the exact names from Plane, separated by commas. The default is `Backlog, Todo, In Progress`.
@@ -18,8 +18,6 @@ docker compose exec scoped-mcp-for-plane python -m app.check
 Open `.secrets/tokens` privately. Give your MCP client only the value after
 `client=` as its bearer token. Use Streamable HTTP at `http://127.0.0.1:8000/mcp`.
 The setup container works offline after the build; `app.check` tests Plane access separately.
-See [runtime permissions](deployment.md#runtime-permissions) for existing
-installs, POSIX file modes and Docker user mapping.
 
 ## Optional presets
 
