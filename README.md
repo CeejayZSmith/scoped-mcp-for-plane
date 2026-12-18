@@ -25,7 +25,7 @@ Enter your Plane API origin, workspace slug, project UUID and API key.
 Accept `observer` for read-only access. Connect to `http://127.0.0.1:8000/mcp`
 with the bearer value after `client=` in `.secrets/tokens`.
 See [setup](docs/setup.md) for other grants, scripted setup and the three-role preset.
-Upgrading an existing installation? Check the [group and mount changes](docs/deployment.md#runtime-permissions) first.
+Upgrading? Check [permission names and runtime access](docs/deployment.md#migrating-a-pinned-deployment) first.
 
 ## The model: tokens, not profiles
 
@@ -66,9 +66,9 @@ use an explicit `permissions` list.
 
 ### Permissions
 
-Permissions are flat. Holding one never implies another; a permission that is
-useless on its own (`work_item:update:state` without `work_item:update`) is
-rejected at startup.
+Field permissions require `work_item:create` or `work_item:update` and apply
+only to operations the token holds. For example, `["work_item:create",
+"work_item:update:labels"]` can file a labelled item without editing existing ones.
 
 | Permission | Controls |
 |---|---|
@@ -83,7 +83,7 @@ rejected at startup.
 | `work_item:update:module` | The `module_id` argument |
 | `work_item:assign` | The `assignee_ids` argument, on create and update |
 | `comment:create` | `create_comment` |
-| `workitem:archive`, `workitem:restore` | Archive and unarchive |
+| `work_item:archive`, `work_item:restore` | Archive and restore |
 | `work_item:delete` | Delete a work item |
 
 A tool a token lacks is **not listed** and is **refused by name** if a client
@@ -97,11 +97,9 @@ Moving a work item into a `completed` state needs **two** independent things:
 1. the token holds `state:set-completed`, and
 2. the target state's **name** is in the token's upstream `states` allowlist.
 
-States are allowlisted by name, not by group: an upstream lists the states it
-may move work into (`["*"]` allows any). The default `agent` upstream lists the
-stock Plane states except completion, so agents cannot close work; a `reviewer`
-or `pm` upstream with `"*"` can. An agent that finishes should post a comment
-with evidence and leave the state alone.
+The same checks apply at creation. Even with `["*"]`, the server must verify
+the state name and group from Plane. The default setup lists `Backlog`, `Todo`
+and `In Progress`. Use the exact workflow names for your projects.
 
 ---
 
@@ -120,13 +118,13 @@ with evidence and leave the state alone.
 | `list_comments` | `comment:list` | A work item's comments |
 | `create_work_item` | `work_item:create` | Create a work item |
 | `update_work_item` | `work_item:update` | Change name/description (+ each field grant) |
-| `create_comment` | `comment:create` | Post a comment (how evidence is recorded) |
-| `archive_work_item` | `workitem:archive` | Archive a **completed or cancelled** item |
-| `restore_archived_work_item` | `workitem:restore` | Return an archived item |
+| `create_comment` | `comment:create` | Post a new comment |
+| `archive_work_item` | `work_item:archive` | Archive an item where supported |
+| `restore_archived_work_item` | `work_item:restore` | Return an archived item where supported |
 | `delete_work_item` | `work_item:delete` | Delete a work item (irreversible through the API) |
 
-Plane Community Edition archives only completed or cancelled items; anything
-else is refused by Plane and reported as a tool error.
+Archive operations require corresponding upstream routes. Plane CE v1.5.1
+does not expose these through its public REST v1 API.
 
 ### What Plane cannot do, and this server does not fake
 
@@ -151,8 +149,8 @@ is the only reversible removal.
 | Plane role | Give a dedicated user the minimum project access needed |
 | Network | Loopback by default; [private override](docs/deployment.md) for container clients |
 
-Refusals happen **before** Plane is called: a blocked call leaves no request
-behind, which the tests assert.
+Tool, project and field denials make no requests. State checks read Plane's
+workflow metadata before allowing a write.
 
 ---
 

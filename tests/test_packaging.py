@@ -61,7 +61,7 @@ def test_private_compose_removes_port_publication() -> None:
 #
 # This list is the review point for the whole feature: adding a new way to
 # destroy data means editing it, which never happens by accident in a diff.
-DESTRUCTIVE_PERMISSIONS: frozenset[str] = frozenset({"work_item:delete", "workitem:archive", "workitem:restore"})
+DESTRUCTIVE_PERMISSIONS: frozenset[str] = frozenset({"work_item:delete", "work_item:archive", "work_item:restore"})
 DESTRUCTIVE_TOOLS: frozenset[str] = frozenset({"delete_work_item", "archive_work_item", "restore_archived_work_item"})
 # (file, function or literal) pairs. Directory prefix is not part of the key,
 # so moving a module keeps the guarantee but the entry must still exist.

@@ -8,12 +8,14 @@ server-side filter would be a correctness trap (NOTES.md F5).
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, get_args
+
+from pydantic import ValidationError
 
 from app.config import Settings, Token
 from app.plane.client import ARCHIVED_WORK_ITEMS, MODULE_ISSUES, PlaneClient
 from app.plane.errors import PermissionDenied, StateNotFound
-from app.plane.schemas import LabelRef, MemberRef, Module, Project, StateRef, WorkItem
+from app.plane.schemas import LabelRef, MemberRef, Module, Project, StateGroup, StateRef, WorkItem
 
 
 def _client(settings: Settings, token: Token) -> PlaneClient:
@@ -26,6 +28,7 @@ async def list_projects(settings: Settings, token: Token) -> list[Project]:
     A token with a wildcard project list sees everything its upstream key can
     see; otherwise the list is narrowed to the token's own allowlist.
     """
+    settings.check_tool(token, "list_projects")
     async with _client(settings, token) as plane:
         rows = await plane.list_projects()
     projects = [Project.model_validate(row) for row in rows]
@@ -37,21 +40,26 @@ async def list_projects(settings: Settings, token: Token) -> list[Project]:
 
 
 async def list_modules(settings: Settings, token: Token, project_id: str) -> list[Module]:
-    settings.check_project(token, project_id)
+    settings.check_tool(token, "list_modules", project_id)
     async with _client(settings, token) as plane:
         rows = await plane.list_modules(project_id)
     return [Module.model_validate(row) for row in rows]
 
 
 async def list_states(settings: Settings, token: Token, project_id: str) -> list[StateRef]:
-    settings.check_project(token, project_id)
+    settings.check_tool(token, "list_states", project_id)
+    return await _project_states(settings, token, project_id)
+
+
+async def _project_states(settings: Settings, token: Token, project_id: str) -> list[StateRef]:
+    """Internal state checks need no permission to expose the state catalogue."""
     async with _client(settings, token) as plane:
         rows = await plane.list_states(project_id)
     return [StateRef.model_validate(row) for row in rows]
 
 
 async def list_labels(settings: Settings, token: Token, project_id: str) -> list[LabelRef]:
-    settings.check_project(token, project_id)
+    settings.check_tool(token, "list_labels", project_id)
     async with _client(settings, token) as plane:
         rows = await plane.list_labels(project_id)
     return [LabelRef.model_validate(row) for row in rows]
@@ -59,7 +67,7 @@ async def list_labels(settings: Settings, token: Token, project_id: str) -> list
 
 async def list_members(settings: Settings, token: Token, project_id: str) -> list[MemberRef]:
     """Project members, which is the set of valid assignees."""
-    settings.check_project(token, project_id)
+    settings.check_tool(token, "list_members", project_id)
     async with _client(settings, token) as plane:
         rows = await plane.list_members(project_id)
     return [MemberRef.model_validate(row) for row in rows]
@@ -67,7 +75,7 @@ async def list_members(settings: Settings, token: Token, project_id: str) -> lis
 
 async def list_archived(settings: Settings, token: Token, project_id: str) -> list[WorkItem]:
     """Archived work items. CE archives only completed or cancelled items."""
-    settings.check_project(token, project_id)
+    settings.check_tool(token, "list_archived_work_items", project_id)
     async with _client(settings, token) as plane:
         rows = await plane.list_all(ARCHIVED_WORK_ITEMS.format(project_id=project_id))
     return [WorkItem.model_validate(row) for row in rows]
@@ -93,7 +101,7 @@ async def list_work_items(
     Plane offers, because a client-side filter cannot stop early without risking
     a missed match.
     """
-    settings.check_project(token, project_id)
+    settings.check_tool(token, "list_work_items", project_id)
     async with _client(settings, token) as plane:
         if module_id is not None:
             path = MODULE_ISSUES.format(project_id=project_id, module_id=module_id)
@@ -144,7 +152,7 @@ async def module_membership(plane: PlaneClient, project_id: str) -> dict[str, li
 
 
 async def get_work_item(settings: Settings, token: Token, project_id: str, issue_id: str) -> WorkItem:
-    settings.check_project(token, project_id)
+    settings.check_tool(token, "get_work_item", project_id)
     async with _client(settings, token) as plane:
         row = await plane.get_work_item(project_id, issue_id)
         item = WorkItem.model_validate(row)
@@ -153,7 +161,7 @@ async def get_work_item(settings: Settings, token: Token, project_id: str, issue
 
 
 async def list_comments(settings: Settings, token: Token, project_id: str, issue_id: str) -> list[dict[str, Any]]:
-    settings.check_project(token, project_id)
+    settings.check_tool(token, "list_comments", project_id)
     async with _client(settings, token) as plane:
         return await plane.list_comments(project_id, issue_id)
 
@@ -176,14 +184,18 @@ async def require_settable_state(settings: Settings, token: Token, project_id: s
     name the allowlist does not cover is refused here with the allowed list in
     the message.
     """
-    states = await list_states(settings, token, project_id)
-    upstream = settings.upstream_for(token)
-    for state in states:
-        if state.id == state_id:
-            settings.check_state(upstream, state.name)
-            if state.group == "completed" and not token.can("state:set-completed"):
-                raise PermissionDenied(
-                    f"state {state.name!r} completes work; this token does not hold 'state:set-completed'"
-                )
-            return state
-    raise StateNotFound(f"no state {state_id!r} on project {project_id!r}")
+    settings.check_project(token, project_id)
+    try:
+        states = await _project_states(settings, token, project_id)
+    except ValidationError:
+        raise PermissionDenied("cannot verify state metadata returned by Plane") from None
+    matches = [state for state in states if state.id == state_id]
+    if not matches:
+        raise StateNotFound(f"no state {state_id!r} on project {project_id!r}")
+    state = matches[0]
+    if len(matches) != 1 or not state.name.strip() or state.group not in get_args(StateGroup):
+        raise PermissionDenied(f"cannot verify a unique state name and group for {state_id!r}")
+    settings.check_state(settings.upstream_for(token), state.name)
+    if state.group == "completed" and not token.can("state:set-completed"):
+        raise PermissionDenied(f"state {state.name!r} completes work; this token does not hold 'state:set-completed'")
+    return state

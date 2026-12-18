@@ -1,7 +1,7 @@
 """Permission surface tests.
 
-The property under test: a token sees only the tools it can use, cannot call a
-tool it cannot see by name, and every refusal happens before Plane is asked.
+Local denials make no requests. State checks can read metadata but never mutate
+an item when either gate fails.
 """
 
 from __future__ import annotations
@@ -12,13 +12,15 @@ from typing import Any
 
 import httpx2
 import pytest
-from conftest import ISSUE, MEMBER, PROJECT, STATE_DONE, STATE_TODO, settings, upstream
+from conftest import ISSUE, MEMBER, MODULE, OTHER_PROJECT, PROJECT, STATE_DONE, STATE_TODO, settings, upstream
 from mcp import Client
 
 from app import auth
 from app.config import GRANTS, Settings, Token
 from app.mcp.server import TOOL_PERMISSIONS, GuardedServer
 from app.mcp.tools.registry import register_tools
+from app.plane.errors import PermissionDenied
+from app.services import reads, writes
 
 
 class Recorder:
@@ -26,20 +28,16 @@ class Recorder:
 
     def __init__(self) -> None:
         self.requests: list[httpx2.Request] = []
+        self.states: list[dict[str, Any]] = [
+            {"id": STATE_TODO, "name": "Todo", "group": "unstarted"},
+            {"id": STATE_DONE, "name": "Done", "group": "completed"},
+        ]
 
     async def handle(self, request: httpx2.Request) -> httpx2.Response:
         self.requests.append(request)
         path = request.url.path
         if path.endswith("/states/"):
-            return httpx2.Response(
-                200,
-                json={
-                    "results": [
-                        {"id": STATE_TODO, "name": "Todo", "group": "unstarted"},
-                        {"id": STATE_DONE, "name": "Done", "group": "completed"},
-                    ]
-                },
-            )
+            return httpx2.Response(200, json={"results": self.states})
         if request.method == "DELETE":
             return httpx2.Response(204)
         if path.endswith("/archived-issues/") or path.endswith("/members/"):
@@ -118,14 +116,63 @@ async def call_as(server: GuardedServer, who: Token, name: str, args: dict[str, 
         auth._current_token.reset(reset)
 
 
-async def test_each_grant_sees_exactly_the_tools_its_permissions_gate(server: GuardedServer) -> None:
-    for grant in GRANTS:
-        expected = {name for name, permission in TOOL_PERMISSIONS.items() if grant_permission(grant, permission)}
-        assert await names_for(server, token(grant=grant)) == expected, grant
+# Independent expectations: changing the production mappings must not change
+# what these tests expect a client to see or be allowed to call.
+PROJECT_READS = {
+    "list_modules": {},
+    "list_states": {},
+    "list_labels": {},
+    "list_members": {},
+    "list_work_items": {},
+    "list_archived_work_items": {},
+    "get_work_item": {"issue_id": ISSUE},
+    "list_comments": {"issue_id": ISSUE},
+}
+WRITES = {
+    "create_comment": {"issue_id": ISSUE, "comment_html": "note"},
+    "create_work_item": {"name": "new"},
+    "update_work_item": {"issue_id": ISSUE, "name": "changed"},
+    "archive_work_item": {"issue_id": ISSUE},
+    "restore_archived_work_item": {"issue_id": ISSUE},
+    "delete_work_item": {"issue_id": ISSUE},
+}
+GRANT_WRITES = {
+    "observer": set(),
+    "commenter": {"create_comment"},
+    "planner": {"create_comment", "create_work_item"},
+    "developer": {"create_comment", "create_work_item", "update_work_item"},
+    "reviewer": {"create_comment", "update_work_item", "archive_work_item"},
+    "maintainer": set(WRITES),
+}
 
 
-def grant_permission(grant: str, permission: str) -> bool:
-    return permission in GRANTS[grant]
+@pytest.mark.parametrize(("grant", "allowed"), GRANT_WRITES.items())
+async def test_each_grant_limits_discovery_and_direct_calls(
+    server: GuardedServer, plane: Recorder, grant: str, allowed: set[str]
+) -> None:
+    who = token(grant=grant)
+    assert await names_for(server, who) == {"list_projects", *PROJECT_READS, *allowed}
+    for tool in WRITES.keys() - allowed:
+        result = await call_as(server, who, tool, {"project_id": PROJECT, **WRITES[tool]})
+        assert result.is_error and "not available" in result.content[0].text, tool
+    assert plane.requests == []
+
+
+@pytest.mark.parametrize(("tool", "arguments"), (PROJECT_READS | WRITES).items())
+async def test_each_project_tool_stops_at_the_project_boundary(
+    server: GuardedServer, plane: Recorder, tool: str, arguments: dict[str, str]
+) -> None:
+    result = await call_as(server, token(grant="maintainer"), tool, {"project_id": OTHER_PROJECT, **arguments})
+    assert result.is_error and "allowlist" in result.content[0].text
+    assert plane.requests == []
+
+
+@pytest.mark.parametrize(
+    ("permission", "tool"),
+    [("work_item:archive", "archive_work_item"), ("work_item:restore", "restore_archived_work_item")],
+)
+async def test_custom_archive_and_restore_are_independent(server: GuardedServer, permission: str, tool: str) -> None:
+    assert await names_for(server, token(permissions=[permission])) == {tool}
 
 
 async def test_a_single_permission_lists_a_single_tool(server: GuardedServer) -> None:
@@ -155,11 +202,11 @@ async def test_a_refused_delete_is_never_sent_to_plane(server: GuardedServer, pl
 
 async def test_the_service_layer_also_checks_the_permission(server: GuardedServer, plane: Recorder) -> None:
     """Even if dispatch were bypassed, the service refuses before Plane is called."""
-    from app.services import writes
-
     developer = token(grant="developer")
-    with pytest.raises(Exception, match="work_item:delete"):
+    with pytest.raises(PermissionDenied, match="work_item:delete"):
         await writes.delete_work_item(settings(), developer, PROJECT, ISSUE)
+    with pytest.raises(PermissionDenied, match="member:list"):
+        await reads.list_members(settings(), token(permissions=["project:list"]), PROJECT)
     assert plane.requests == []
 
 
@@ -176,15 +223,62 @@ def test_every_registered_tool_has_exactly_one_permission() -> None:
 # request is never sent.
 
 
-async def test_a_field_the_token_lacks_is_refused_before_plane(server: GuardedServer, plane: Recorder) -> None:
-    editor = token(permissions=["work_item:update"])
-    result = await call_as(
-        server, editor, "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "state_id": STATE_TODO}
-    )
-    assert result.is_error
-    assert "state_id" in (result.content[0].text or "")
-    assert "work_item:update:state" in (result.content[0].text or "")
+@pytest.mark.parametrize(
+    ("tool", "base"), [("create_work_item", "work_item:create"), ("update_work_item", "work_item:update")]
+)
+@pytest.mark.parametrize(
+    ("field", "value", "needed"),
+    [
+        ("state_id", STATE_TODO, "work_item:update:state"),
+        ("priority", "none", "work_item:update:priority"),
+        ("module_id", MODULE, "work_item:update:module"),
+        ("label_ids", [], "work_item:update:labels"),
+        ("assignee_ids", [], "work_item:assign"),
+    ],
+)
+async def test_a_field_the_token_lacks_is_refused_before_plane(
+    server: GuardedServer, plane: Recorder, tool: str, base: str, field: str, value: Any, needed: str
+) -> None:
+    # An otherwise permitted state must not trigger a lookup before another field is checked.
+    permissions = [base] if field == "state_id" else [base, "work_item:update:state"]
+    args = {"project_id": PROJECT, **WRITES[tool], "state_id": STATE_TODO, field: value}
+    result = await call_as(server, token(permissions=permissions), tool, args)
+    assert result.is_error and field in result.content[0].text and needed in result.content[0].text
     assert plane.requests == []
+
+
+@pytest.mark.parametrize("tool", ["create_work_item", "update_work_item"])
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        [{"name": "Todo"}],
+        [{"name": "Todo", "group": None}],
+        [{"name": "Todo", "group": "unknown"}],
+        [{"group": "started"}],
+        [{"name": " ", "group": "completed"}],
+        [{"name": "Todo", "group": "started"}, {"name": "Done", "group": "completed"}],
+    ],
+)
+async def test_unreliable_state_metadata_blocks_even_wildcards(
+    server: GuardedServer, plane: Recorder, tool: str, metadata: list[dict[str, Any]]
+) -> None:
+    plane.states = [{"id": STATE_TODO, **row} for row in metadata]
+    who = token(grant="maintainer", upstream="review")
+    result = await call_as(server, who, tool, {"project_id": PROJECT, **WRITES[tool], "state_id": STATE_TODO})
+    assert result.is_error and "cannot verify" in result.content[0].text
+    assert [request.method for request in plane.requests] == ["GET"]
+
+
+@pytest.mark.parametrize(
+    ("tool", "base"), [("create_work_item", "work_item:create"), ("update_work_item", "work_item:update")]
+)
+async def test_completion_denied_even_when_upstream_is_open(
+    server: GuardedServer, plane: Recorder, tool: str, base: str
+) -> None:
+    who = token(permissions=[base, "work_item:update:state"], upstream="review")
+    result = await call_as(server, who, tool, {"project_id": PROJECT, **WRITES[tool], "state_id": STATE_DONE})
+    assert result.is_error and "state:set-completed" in result.content[0].text
+    assert [request.method for request in plane.requests] == ["GET"]
 
 
 async def test_an_editor_without_priority_may_still_rename(server: GuardedServer, plane: Recorder) -> None:

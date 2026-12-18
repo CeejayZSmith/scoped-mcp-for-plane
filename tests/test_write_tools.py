@@ -12,7 +12,7 @@ from typing import Any
 
 import httpx2
 import pytest
-from conftest import ISSUE, MODULE, OTHER_PROJECT, PROJECT, STATE_DONE, STATE_TODO, settings
+from conftest import ISSUE, LABEL_OPS, MEMBER, MODULE, OTHER_PROJECT, PROJECT, STATE_DONE, STATE_TODO, settings
 from mcp import Client
 
 from app import auth
@@ -244,6 +244,40 @@ async def test_create_work_item_happy_path(server: GuardedServer, upstream: Upst
     sent = wrote(upstream)
     assert len(sent) == 1
     assert sent[0].method == "POST"
+
+
+@pytest.mark.parametrize(
+    ("tool", "base"), [("create_work_item", "work_item:create"), ("update_work_item", "work_item:update")]
+)
+@pytest.mark.parametrize(
+    ("field", "value", "right", "key"),
+    [
+        ("state_id", STATE_TODO, "work_item:update:state", "state_id"),
+        ("priority", "high", "work_item:update:priority", "priority"),
+        ("module_id", MODULE, "work_item:update:module", None),
+        ("label_ids", [LABEL_OPS], "work_item:update:labels", "labels"),
+        ("assignee_ids", [MEMBER], "work_item:assign", "assignees"),
+    ],
+)
+async def test_field_grants_work_with_only_one_base_operation(
+    server: GuardedServer, upstream: Upstream, tool: str, base: str, field: str, value: Any, right: str, key: str | None
+) -> None:
+    import json
+
+    who = Token.model_validate({"name": "limited", "permissions": [base, right], "projects": [PROJECT]})
+    reset = auth._current_token.set(who)
+    try:
+        async with Client(server) as client:
+            assert [t.name for t in (await client.list_tools()).tools] == [tool]
+            args = {"name": "created"} if tool == "create_work_item" else {"issue_id": ISSUE}
+            result = await client.call_tool(tool, {"project_id": PROJECT, **args, field: value})
+    finally:
+        auth._current_token.reset(reset)
+    assert not result.is_error, result.content
+    if key is None:
+        assert upstream.membership[ISSUE] == {MODULE}
+    else:
+        assert json.loads(wrote(upstream)[0].content)[key] == value
 
 
 async def test_update_work_item_sends_only_supplied_fields(server: GuardedServer, upstream: Upstream) -> None:
@@ -559,10 +593,11 @@ async def test_create_into_an_unknown_module_is_refused_before_creating(
     assert not any(r.method == "POST" and r.url.path.endswith("/issues/") for r in upstream.requests)
 
 
-async def test_a_create_that_cannot_attach_its_module_is_rolled_back(
-    server: GuardedServer, upstream: Upstream, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("grant", ["maintainer", "developer"])
+async def test_cleanup_of_a_partial_create_requires_delete_permission(
+    server: GuardedServer, upstream: Upstream, monkeypatch: pytest.MonkeyPatch, grant: str
 ) -> None:
-    """If the relation write fails after create, the new item is deleted, not orphaned."""
+    """Recovery cannot exercise a permission the caller does not have."""
     from app.plane.client import PlaneClient
 
     created: list[str] = []
@@ -589,9 +624,11 @@ async def test_a_create_that_cannot_attach_its_module_is_rolled_back(
 
     monkeypatch.setattr("app.services.reads.PlaneClient", factory)
     monkeypatch.setattr("app.services.writes.PlaneClient", factory)
-    result = await call(
-        server, "maintainer", "create_work_item", {"project_id": PROJECT, "name": "x", "module_id": MODULE}
-    )
+    result = await call(server, grant, "create_work_item", {"project_id": PROJECT, "name": "x", "module_id": MODULE})
     assert result.is_error
     assert created == [ISSUE]
-    assert deleted == [ISSUE]
+    if grant == "maintainer":
+        assert deleted == [ISSUE]
+    else:
+        assert not deleted
+        assert ISSUE in result.content[0].text and "work_item:delete" in result.content[0].text

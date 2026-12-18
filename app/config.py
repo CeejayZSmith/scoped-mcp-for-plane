@@ -1,7 +1,7 @@
 """Configuration and the security rules derived from it.
 
-This module owns every business rule. Tool handlers may not re-implement any of
-them; they ask the functions here.
+Policy models use the vocabulary in `app.permissions`. Handlers delegate
+access checks to these models and the service layer.
 
 Three ideas shape the file:
 
@@ -38,6 +38,7 @@ from typing import Annotated, Any, Literal, Self
 from pydantic import (
     AfterValidator,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     ModelWrapValidatorHandler,
@@ -47,6 +48,15 @@ from pydantic import (
     model_validator,
 )
 
+from app.permissions import (
+    GRANTS,
+    PERMISSIONS,
+    TOOL_PERMISSIONS,
+    GrantName,
+    Permission,
+    check_permissions,
+    current_permission,
+)
 from app.plane.errors import PermissionDenied, ProjectNotAllowed, StateNotInAllowlist
 from app.plane.schemas import ResourceId
 from app.secrets import SecretError, SecretResolver, plane_variable, secret_name
@@ -55,6 +65,7 @@ __all__ = [
     "GRANTS",
     "PERMISSIONS",
     "ConfigError",
+    "GrantName",
     "Permission",
     "Settings",
     "Token",
@@ -85,156 +96,6 @@ type PolicyMap[K, V] = Annotated[
     AfterValidator(lambda data: MappingProxyType(data)),
     WrapSerializer(lambda data, handler: handler(dict(data))),
 ]
-
-# --- permissions -------------------------------------------------------------
-#
-# Flat and explicit. There are no implied parents: a token that may update a
-# work item does not automatically gain the right to move it to another state.
-# The single helper relationship (`state:set-completed` without
-# `work_item:update:state`) is enforced as an error, not expanded.
-
-READ_PERMISSIONS: frozenset[str] = frozenset(
-    {
-        "project:list",
-        "module:list",
-        "state:list",
-        "label:list",
-        "member:list",
-        "work_item:list",
-        "work_item:get",
-        "comment:list",
-        "archived:list",
-    }
-)
-
-WRITE_PERMISSIONS: frozenset[str] = frozenset(
-    {
-        "comment:create",
-        "work_item:create",
-        "work_item:update",
-        "work_item:update:state",
-        "state:set-completed",
-        "work_item:update:priority",
-        "work_item:update:labels",
-        "work_item:update:module",
-        "work_item:assign",
-        "work_item:delete",
-        "workitem:archive",
-        "workitem:restore",
-    }
-)
-
-PERMISSIONS: frozenset[str] = READ_PERMISSIONS | WRITE_PERMISSIONS
-
-# A permission that is meaningless without its base grant.
-_DEPENDS = {
-    "work_item:update:state": {"work_item:update"},
-    "work_item:update:priority": {"work_item:update"},
-    "work_item:update:labels": {"work_item:update"},
-    "work_item:update:module": {"work_item:update"},
-    "state:set-completed": {"work_item:update:state"},
-    "work_item:assign": {"work_item:create", "work_item:update"},
-}
-
-# The permission each field argument needs on create and on update. Any field a
-# token lacks is refused *by name* rather than silently dropped, so a model can
-# read the refusal and adapt.
-FIELD_PERMISSIONS: dict[str, str] = {
-    "state_id": "work_item:update:state",
-    "state": "work_item:update:state",
-    "priority": "work_item:update:priority",
-    "labels": "work_item:update:labels",
-    "label_ids": "work_item:update:labels",
-    "module_id": "work_item:update:module",
-    "assignee_ids": "work_item:assign",
-}
-
-GRANTS: dict[str, frozenset[str]] = {
-    # Reader, nothing else.
-    "observer": READ_PERMISSIONS,
-    # Reads and comments — the evidence-posting actor.
-    "commenter": READ_PERMISSIONS | {"comment:create"},
-    # Files work and hands it out, but cannot start it.
-    "planner": READ_PERMISSIONS | {"comment:create", "work_item:create", "work_item:assign"},
-    # Works items through everything except completion and deletion.
-    "developer": READ_PERMISSIONS
-    | {
-        "comment:create",
-        "work_item:create",
-        "work_item:update",
-        "work_item:update:state",
-        "work_item:update:priority",
-        "work_item:update:labels",
-        "work_item:update:module",
-        "work_item:assign",
-    },
-    # Verifies work: may set completed, may not create or delete.
-    "reviewer": READ_PERMISSIONS
-    | {
-        "comment:create",
-        "work_item:update",
-        "work_item:update:state",
-        "state:set-completed",
-        "work_item:update:priority",
-        "work_item:update:labels",
-        "work_item:update:module",
-        "workitem:archive",
-    },
-    # Everything the server can do to an existing item, including deletion.
-    "maintainer": READ_PERMISSIONS
-    | {
-        "comment:create",
-        "work_item:create",
-        "work_item:update",
-        "work_item:update:state",
-        "state:set-completed",
-        "work_item:update:priority",
-        "work_item:update:labels",
-        "work_item:update:module",
-        "work_item:assign",
-        "work_item:delete",
-        "workitem:archive",
-        "workitem:restore",
-    },
-}
-
-Permission = Literal[
-    "project:list",
-    "module:list",
-    "state:list",
-    "label:list",
-    "member:list",
-    "work_item:list",
-    "work_item:get",
-    "comment:list",
-    "archived:list",
-    "comment:create",
-    "work_item:create",
-    "work_item:update",
-    "work_item:update:state",
-    "state:set-completed",
-    "work_item:update:priority",
-    "work_item:update:labels",
-    "work_item:update:module",
-    "work_item:assign",
-    "work_item:delete",
-    "workitem:archive",
-    "workitem:restore",
-]
-
-GrantName = Literal["observer", "commenter", "planner", "developer", "reviewer", "maintainer"]
-
-
-def _check_permissions(owner: str, permissions: frozenset[str]) -> None:
-    """Refuse unknown, empty, or dependent-without-base permission sets."""
-    if not permissions:
-        raise ValueError(f"{owner} has an empty permission list")
-    unknown = permissions - PERMISSIONS
-    if unknown:
-        raise ValueError(f"{owner} names unknown permissions: {', '.join(sorted(unknown))}")
-    for permission, needed in _DEPENDS.items():
-        if permission in permissions and not (needed & permissions):
-            raise ValueError(f"{owner} has {permission!r} without {' or '.join(sorted(repr(item) for item in needed))}")
 
 
 def _check_list(owner: str, values: tuple[str, ...], what: str) -> None:
@@ -314,7 +175,7 @@ class Token(BaseModel):
 
     name: NonBlank
     grant: GrantName | None = None
-    permissions: frozenset[Permission] | None = None
+    permissions: frozenset[Annotated[Permission, BeforeValidator(current_permission)]] | None = None
     upstream: NonBlank | None = None
     projects: tuple[ResourceId | Literal["*"], ...] = Field(min_length=1)
 
@@ -322,7 +183,7 @@ class Token(BaseModel):
     def _check(self) -> Token:
         if (self.grant is None) == (self.permissions is None):
             raise ValueError("a token needs exactly one of 'grant' or 'permissions'")
-        _check_permissions(self.name, self.effective_permissions)
+        check_permissions(self.name, self.effective_permissions)
         _check_list(f"token {self.name!r} projects", self.projects, "project")
         return self
 
@@ -506,6 +367,12 @@ class Settings(_ResolvedModel):
     def check_can(self, token: Token, permission: str) -> None:
         if not token.can(permission):
             raise PermissionDenied(f"token {token.name!r} does not hold {permission!r}")
+
+    def check_tool(self, token: Token, tool: str, project_id: str | None = None) -> None:
+        """Enforce the same tool permission at dispatch and at the service boundary."""
+        self.check_can(token, TOOL_PERMISSIONS[tool])
+        if project_id is not None:
+            self.check_project(token, project_id)
 
     def check_state(self, upstream: Upstream, state_name: str) -> None:
         if not upstream.allows_state(state_name):

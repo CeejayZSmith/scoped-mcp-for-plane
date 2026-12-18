@@ -14,7 +14,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.config import FIELD_PERMISSIONS, Settings, Token
+from app.config import Settings, Token
+from app.permissions import FIELD_PERMISSIONS
 from app.plane.client import PlaneClient
 from app.plane.errors import (
     DeleteNotConfirmed,
@@ -31,10 +32,17 @@ from app.plane.schemas import CreateComment, CreateWorkItem, UpdateWorkItem, Wor
 from app.services import reads
 
 
-def _check_fields(token: Token, supplied: dict[str, bool]) -> None:
-    """Refuse a supplied field the token has no permission for, before any call."""
+def _check_fields(token: Token, body: CreateWorkItem | UpdateWorkItem, module_id: str | None) -> None:
+    """Check all supplied fields, including empty lists, before any lookup."""
+    supplied = {
+        "state_id": body.state_id,
+        "priority": body.priority,
+        "label_ids": body.labels,
+        "module_id": module_id,
+        "assignee_ids": body.assignees,
+    }
     for field, permission in FIELD_PERMISSIONS.items():
-        if supplied.get(field) and not token.can(permission):
+        if supplied[field] is not None and not token.can(permission):
             raise PermissionDenied(f"this token may not set {field!r}; it needs {permission!r}")
 
 
@@ -50,18 +58,8 @@ async def create_work_item(
     *,
     module_id: str | None = None,
 ) -> WorkItem:
-    settings.check_can(token, "work_item:create")
-    settings.check_project(token, project_id)
-    _check_fields(
-        token,
-        {
-            "state_id": body.state_id is not None,
-            "priority": body.priority is not None,
-            "labels": body.labels is not None,
-            "module_id": module_id is not None,
-            "assignee_ids": body.assignees is not None,
-        },
-    )
+    settings.check_tool(token, "create_work_item", project_id)
+    _check_fields(token, body, module_id)
     if body.state_id is not None:
         # Raises StateNotInAllowlist / StateNotFound before anything is sent.
         await reads.require_settable_state(settings, token, project_id, body.state_id)
@@ -77,9 +75,12 @@ async def create_work_item(
                 # Membership is a relation, set by its own call, not an issue
                 # field (NOTES.md F10).
                 await _assign_module(plane, project_id, module_id, item_id)
-            except PlaneError:
-                # The create already succeeded; do not leave an item with no
-                # module behind it. Roll it back, then let the error surface.
+            except PlaneError as exc:
+                if not token.can("work_item:delete"):
+                    raise ModuleNotApplied(
+                        f"Work item {item_id} was created but module assignment failed. "
+                        "No cleanup attempted: this token lacks 'work_item:delete'. Check membership before retrying."
+                    ) from exc
                 await _roll_back_create(plane, project_id, item_id)
                 raise
         if body.state_id is not None or module_id is not None:
@@ -104,18 +105,8 @@ async def update_work_item(
     *,
     module_id: str | None = None,
 ) -> WorkItem:
-    settings.check_can(token, "work_item:update")
-    settings.check_project(token, project_id)
-    _check_fields(
-        token,
-        {
-            "state_id": body.state_id is not None,
-            "priority": body.priority is not None,
-            "labels": body.labels is not None,
-            "module_id": module_id is not None,
-            "assignee_ids": body.assignees is not None,
-        },
-    )
+    settings.check_tool(token, "update_work_item", project_id)
+    _check_fields(token, body, module_id)
     if body.state_id is not None:
         await reads.require_settable_state(settings, token, project_id, body.state_id)
     payload = body.payload()
@@ -217,23 +208,20 @@ def _require_state_applied(item: WorkItem, requested: str | None) -> None:
 async def create_comment(
     settings: Settings, token: Token, project_id: str, issue_id: str, body: CreateComment
 ) -> dict[str, Any]:
-    settings.check_can(token, "comment:create")
-    settings.check_project(token, project_id)
+    settings.check_tool(token, "create_comment", project_id)
     async with _client(settings, token) as plane:
         return await plane.create_comment(project_id, issue_id, body.model_dump())
 
 
 async def archive_work_item(settings: Settings, token: Token, project_id: str, issue_id: str) -> WorkItem:
-    settings.check_can(token, "workitem:archive")
-    settings.check_project(token, project_id)
+    settings.check_tool(token, "archive_work_item", project_id)
     async with _client(settings, token) as plane:
         row = await plane.archive_work_item(project_id, issue_id)
     return WorkItem.model_validate(row)
 
 
 async def restore_archived_work_item(settings: Settings, token: Token, project_id: str, issue_id: str) -> WorkItem:
-    settings.check_can(token, "workitem:restore")
-    settings.check_project(token, project_id)
+    settings.check_tool(token, "restore_archived_work_item", project_id)
     async with _client(settings, token) as plane:
         row = await plane.restore_archived_work_item(project_id, issue_id)
     return WorkItem.model_validate(row)
@@ -247,8 +235,7 @@ async def delete_work_item(settings: Settings, token: Token, project_id: str, is
     delete did not take — the same "never report a success that happened"
     rule the state write follows (NOTES.md F7, F8).
     """
-    settings.check_can(token, "work_item:delete")
-    settings.check_project(token, project_id)
+    settings.check_tool(token, "delete_work_item", project_id)
     async with _client(settings, token) as plane:
         await plane.delete_work_item(project_id, issue_id)
         try:

@@ -489,3 +489,18 @@ def test_resolved_validation_errors_never_include_secret_inputs(bearer: str, sco
         )
     diagnostic = str(caught.value) + repr(caught.value) + caught.value.json()
     assert bearer not in diagnostic and "key-sentinel" not in diagnostic
+
+
+def test_custom_policy_migration_preserves_scope_and_names_both_replacements(tmp_path: Path) -> None:
+    data = minimal_config(permissions=["project:list", "workitem:archive", "workitem:restore"])
+    entry = data["tokens"]["open-webui"]
+    del entry["grant"]
+    with pytest.raises(ConfigError) as caught:
+        load_config_file(write_config(tmp_path, data))
+    for verb in ("archive", "restore"):
+        assert f"replace 'workitem:{verb}' with 'work_item:{verb}'" in str(caught.value)
+    entry["permissions"] = ["project:list", "work_item:archive", "work_item:restore"]
+    env = {"PLANE_KEY__AGENT": "key", "MCP_TOKEN__open-webui": TOKEN}
+    policy = load_settings(write_config(tmp_path, data), resolver=resolver(tmp_path, env))
+    assert policy.tokens[TOKEN].effective_permissions == set(entry["permissions"])
+    assert policy.projects_for(policy.tokens[TOKEN]) == {PROJECT}

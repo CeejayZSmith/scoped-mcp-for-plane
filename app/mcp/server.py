@@ -22,6 +22,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from app.auth import current_token
 from app.config import Settings, Token
+from app.permissions import TOOL_PERMISSIONS as TOOL_PERMISSIONS
 
 
 class GuardedServer(MCPServer):
@@ -52,27 +53,6 @@ class GuardedServer(MCPServer):
         if token is None or name not in allowed:
             raise ToolError(f"Tool {name!r} is not available to this token.")
         return await super().call_tool(name, arguments, context)
-
-
-# Every registered tool and the single permission it needs. Kept here, next to
-# the dispatcher, so "what can be called?" has one answer.
-TOOL_PERMISSIONS: dict[str, str] = {
-    "list_projects": "project:list",
-    "list_modules": "module:list",
-    "list_states": "state:list",
-    "list_labels": "label:list",
-    "list_members": "member:list",
-    "list_work_items": "work_item:list",
-    "list_archived_work_items": "archived:list",
-    "get_work_item": "work_item:get",
-    "list_comments": "comment:list",
-    "create_work_item": "work_item:create",
-    "update_work_item": "work_item:update",
-    "create_comment": "comment:create",
-    "archive_work_item": "workitem:archive",
-    "restore_archived_work_item": "workitem:restore",
-    "delete_work_item": "work_item:delete",
-}
 
 
 def may_use(token: Token, tool_name: str) -> bool:
