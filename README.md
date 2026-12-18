@@ -133,8 +133,8 @@ is the only reversible removal.
 | State allowlist | A work item may only be moved into a state whose name is in the upstream's `states` (`["*"]` allows any); the name is read from Plane, never trusted from the caller |
 | Completion gate | A `completed`-group state additionally needs `state:set-completed` on the token |
 | Upstream | The Plane key never leaves the server; one Plane identity per upstream gives real attribution |
-| Plane role | The dedicated Plane user should be Contributor on one project only (deployment step) |
-| Network | Two internal Docker networks, no published ports |
+| Plane role | Give a dedicated user the minimum project access needed |
+| Network | Loopback by default; [private override](docs/deployment.md) for container clients |
 
 Refusals happen **before** Plane is called: a blocked call leaves no request
 behind, which the tests assert.
@@ -147,7 +147,7 @@ Config is **data, secrets are references**. Policy lives in `config.json`;
 every secret in it is a *name*, resolved at startup from the environment, a
 `*_FILE` path, `/run/secrets`, or `./.secrets`. The config file can therefore
 be reviewed and versioned without leaking a Plane key or a bearer token, and
-`docker compose restart` reloads it.
+`docker compose up -d --force-recreate` reloads it even after file replacement.
 
 ### Quick start
 
@@ -167,7 +167,7 @@ client and use it. Lose it, and rerun `./setup.sh`.
 ```json
 {
   "plane": { "url": "https://plane.example.com", "host_header": "plane.example.com", "workspace_slug": "example" },
-  "mcp_allowed_hosts": ["plane-mcp", "plane-mcp:*"],
+  "mcp_allowed_hosts": ["plane-mcp", "plane-mcp:*", "127.0.0.1:8000", "localhost:8000"],
   "log_level": "INFO",
   "upstreams": {
     "default": { "plane_key_ref": "agent", "states": ["Backlog", "Todo", "In Progress"] },
@@ -264,11 +264,12 @@ and `/run/secrets`). Because the directory is mounted whole, compose declares no
 per-secret list and cannot drift from `config.json`: add an upstream and its file
 is found without editing compose. Changing a grant or a state list is an edit to
 `config.json`; rotating a key or a token is a change under `.secrets/`. Either
-way, `docker compose up -d` applies it.
+way, `docker compose up -d --force-recreate` applies it.
 
 The container runs as uid 10001 with a **read-only root filesystem**,
-`cap_drop: ALL`, `no-new-privileges`, a `/tmp` tmpfs and no published ports. It
-listens on `plane-mcp:8000` inside the `example-client-network` network.
+`cap_drop: ALL`, `no-new-privileges` and a `/tmp` tmpfs. Connect to
+`http://127.0.0.1:8000/mcp` locally. For container clients, follow the
+[private deployment guide](docs/deployment.md) to remove the host port.
 
 ### Locally (development)
 
@@ -299,7 +300,7 @@ Add `token_ref: "<ref>"` under `tokens` with a `name`, one of
 (or set `MCP_TOKEN__<ref>`). Then:
 
 ```bash
-docker compose restart plane-mcp
+docker compose up -d --force-recreate plane-mcp
 ```
 
 Give the value to the client (Open WebUI: MCP server settings; OpenCode: the
@@ -332,7 +333,7 @@ activity log. To attribute agents separately, give each agent its own upstream
 
 ---
 
-## Connecting Open WebUI
+## Connecting Open WebUI on a shared private network
 
 | Field | Value |
 |---|---|
@@ -365,7 +366,7 @@ it is reviewed and listed.
 
 ## Documentation
 
-- `PLAN.md` — the original specification (historical).
+- [Deployment and migration](docs/deployment.md)
 - `NOTES.md` — findings from auditing the specification against Plane, and how
   the implementation has evolved away from it.
 - `CHANGELOG.md` — dated record.

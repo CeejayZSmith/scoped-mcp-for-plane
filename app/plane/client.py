@@ -3,8 +3,7 @@
 Plain HTTP over `httpx2`; no SDK. Three rules hold here and nowhere else:
 
 * The `Host` header Plane's proxy routes on is added in exactly one place.
-* Endpoint paths are defined once, so switching `/issues/` to `/work-items/`
-  is a single-line change (PLAN.md section 4).
+* Endpoint paths are defined together.
 * Every non-success response becomes a typed error from `app.plane.errors`.
 
 Nothing in this module knows about MCP, tokens, or allowlists. It is given a
@@ -32,7 +31,7 @@ from app.plane.pagination import PER_PAGE_DEFAULT, PageFetcher, iter_pages
 logger = logging.getLogger(__name__)
 
 # Paths, in one place. `/issues/` and `/work-items/` are aliases on v1.5.1;
-# `/issues/` is the older, more widely documented spelling (PLAN.md section 4).
+# `/issues/` is the legacy spelling.
 PROJECTS = "/projects/"
 MODULES = "/projects/{project_id}/modules/"
 STATES = "/projects/{project_id}/states/"
@@ -91,7 +90,7 @@ class PlaneClient:
         self._settings = settings
         headers = {
             # Required when addressing the proxy by container name; set here and
-            # nowhere else so it cannot drift (PLAN.md section 4).
+            # nowhere else so it cannot drift.
             "Host": settings.plane_host_header,
             "X-API-Key": api_key,
             "Accept": "application/json",

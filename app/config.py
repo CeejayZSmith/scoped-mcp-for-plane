@@ -313,7 +313,7 @@ DEFAULT_CONFIG_FILE = Path("config.json")
 _DEFAULT_PLANE_URL = "https://plane.invalid"
 _DEFAULT_HOST_HEADER = "plane.invalid"
 _DEFAULT_WORKSPACE_SLUG = "example"
-_DEFAULT_MCP_HOSTS = ["plane-mcp", "plane-mcp:*"]
+_DEFAULT_MCP_HOSTS = ["plane-mcp", "plane-mcp:*", "127.0.0.1:8000", "localhost:8000"]
 _DEFAULT_AGENT_STATES = ["Backlog", "Todo", "In Progress"]
 
 

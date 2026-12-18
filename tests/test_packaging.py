@@ -27,7 +27,7 @@ from app.mcp.server import TOOL_PERMISSIONS  # noqa: E402
 
 
 def test_dockerfile_installs_source_before_pip_install() -> None:
-    """PLAN.md section 7: copying only pyproject.toml first fails the build."""
+    """Copying only pyproject.toml first fails the build."""
     text = (ROOT / "Dockerfile").read_text()
     copy_app = text.index("COPY app ./app")
     pip_install = text.index("/opt/venv/bin/pip install")
@@ -40,18 +40,18 @@ def test_dockerfile_runs_as_non_root() -> None:
     assert "PYTHONDONTWRITEBYTECODE=1" in text
 
 
-def test_compose_keeps_hardening_and_publishes_no_ports() -> None:
+def test_compose_keeps_hardening_and_uses_loopback() -> None:
     text = (ROOT / "compose.yaml").read_text()
     assert "read_only: true" in text
     assert "no-new-privileges:true" in text
     assert "cap_drop:" in text and "- ALL" in text
-    assert "ports:" not in text, "the service must not publish ports"
+    assert '"127.0.0.1:8000:8000"' in text
+    assert "external: true" not in text
 
 
-def test_compose_uses_both_internal_networks() -> None:
-    text = (ROOT / "compose.yaml").read_text()
-    assert "example-client-network" in text
-    assert "proxy-plane" in text
+def test_private_compose_removes_port_publication() -> None:
+    text = (ROOT / "compose.private.example.yaml").read_text()
+    assert "ports: !reset []" in text
     assert "external: true" in text
 
 

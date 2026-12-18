@@ -3,12 +3,6 @@
 # Two-stage build: the toolchain stays in the builder, the runtime image carries
 # only the application and its dependencies.
 #
-# Deliberate deviations from PLAN.md section 7 (recorded in NOTES.md F6):
-#   * Python 3.14 instead of 3.12, matching the current stable release.
-#   * Dependencies live in a venv owned by the runtime user, not in system
-#     Python. `pip install .` into system Python as a non-root user fails, and
-#     the venv is what lets `read_only: true` work without a writable layer.
-
 FROM python:3.14-slim AS builder
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -19,7 +13,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /build
 
 # The source must be present before `pip install .` — the build backend has to
-# find the package (PLAN.md section 7).
+# find the package.
 COPY pyproject.toml README.md ./
 COPY app ./app
 
@@ -34,7 +28,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PATH="/opt/venv/bin:$PATH"
 
-# A non-root user with a fixed uid, matching the compose `user`.
+# A non-root user with a fixed uid.
 RUN useradd --system --uid 10001 --home-dir /nonexistent --shell /usr/sbin/nologin mcp
 
 COPY --from=builder /opt/venv /opt/venv

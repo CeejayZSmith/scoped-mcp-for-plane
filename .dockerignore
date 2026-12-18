@@ -1,0 +1,6 @@
+# Allow only inputs needed by the application Dockerfile.
+**
+!README.md
+!pyproject.toml
+!app/
+!app/**/*.py

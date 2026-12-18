@@ -16,3 +16,11 @@ config.json
 .secrets/
 .bearer-token
 .env.bak-*
+*.env
+.env.*
+!.env.example
+compose.override.y*ml
+compose.private.y*ml
+config.json.*
+.secrets.bak*
+plane-lab/.state/
