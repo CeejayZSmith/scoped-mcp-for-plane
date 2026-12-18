@@ -4,8 +4,8 @@
 
 Add MCP to any compatible **Plane Cloud or self-hosted** instance with granular,
 per-client controls. Each client gets its own bearer token and sees only the
-tools, fields and projects that token allows; the Plane API key stays on the
-server.
+tools, fields and projects that token allows; any Plane API keys stay on the
+mcp server.
 
 ## Quick start
 
@@ -38,12 +38,14 @@ and [deployment](docs/deployment.md) for container clients and upgrades.
 
 ## Why I built this
 
-I wanted a planner agent to file and assign work without also being able to
-close or delete it. Plane's personal access tokens belong to a person and its
-project roles are coarse, so that distinction is hard to express upstream.
-This server adds per-token permissions in front of Plane: one client can plan
-and comment, another can move work to completion, and only a maintainer can
-delete.
+I wanted chat to a **Planner AI agent** and ask it to create/assign tasks, but 
+without full access to also be able to close or delete tasks. I also wanted a 
+**Reviewer AI Agent** to only be able to read tasks but not move their status 
+into `In Progress`, from `Backlog`, etc. Plane's personal access tokens belong 
+to an account and its project roles are coarse, so that distinction is hard to 
+express upstream. This server adds per-token permissionsin front of Plane: one
+client can plan and comment, another can move work to completion, and only a 
+maintainer candelete.
 
 Client tokens keep the Plane key server-side. A token is an MCP credential
 only; it never carries the Plane key. Each upstream is a Plane key held by the
