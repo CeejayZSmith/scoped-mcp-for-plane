@@ -11,6 +11,8 @@ build/
 .coverage
 htmlcov/
 
-# Local secrets — never commit
+# Local policy and secrets — never commit
+config.json
+.secrets/
 .bearer-token
 .env.bak-*

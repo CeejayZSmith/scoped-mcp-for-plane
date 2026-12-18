@@ -1,0 +1,26 @@
+{
+  "plane": {
+    "url": "http://plane.example.com:80",
+    "host_header": "plane.example.com",
+    "workspace_slug": "example"
+  },
+  "mcp_allowed_hosts": ["plane-mcp", "plane-mcp:*"],
+  "log_level": "INFO",
+
+  "upstreams": {
+    "default": {
+      "plane_key_ref": "agent",
+      "states": ["Backlog", "Todo", "In Progress"]
+    }
+  },
+
+  "tokens": {
+    "open-webui": {
+      "token_ref": "open-webui",
+      "name": "open-webui",
+      "grant": "developer",
+      "upstream": "default",
+      "projects": ["*"]
+    }
+  }
+}
