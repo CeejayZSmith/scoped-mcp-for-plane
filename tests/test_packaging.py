@@ -1,4 +1,4 @@
-"""Offline startup check; image and rendered Compose checks live in scripts/check-compose.sh."""
+"""Offline startup check."""
 
 import builtins
 import os

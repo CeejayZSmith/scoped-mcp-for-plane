@@ -145,8 +145,8 @@ The default test suite runs offline against a mocked Plane upstream:
 
 ```sh
 uv sync --extra dev
+uv run pytest
 uv run uvicorn app.entrypoint:factory --factory --port 8000
-sh scripts/check-local.sh test   # also: lock, format, lint, types, shellcheck, wheel
 ```
 
 

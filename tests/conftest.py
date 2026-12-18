@@ -44,10 +44,6 @@ DEFAULT_STATES = ["Backlog", "Todo", "In Progress"]
 OPEN_STATES = ["*"]
 
 
-def pytest_addoption(parser: pytest.Parser) -> None:
-    parser.addoption("--plane-lab", action="store_true", help="Enable live tests on the disposable CE lab")
-
-
 def upstream(states: list[str] | None = None, *, key: str = "k-rw") -> Upstream:
     return Upstream.model_validate({"plane_key": key, "states": states or DEFAULT_STATES})
 

@@ -145,7 +145,7 @@ class Upstream(_ResolvedModel):
     plane_key: SecretStr = Field(exclude=True, repr=False)
     # The operator's gate: work may only be moved into a state named here.
     # `["*"]` allows any state. `state:set-completed` on the token is still a
-    # separate capability gate (see NOTES, the two-gate rule).
+    # separate capability gate (the two-gate rule).
     states: tuple[NonBlank, ...] = Field(min_length=1)
 
     def model_post_init(self, context: Any) -> None:

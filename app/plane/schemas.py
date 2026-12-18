@@ -4,7 +4,7 @@ Response models tolerate extra fields from different Plane versions.
 Requests use the same UUID, priority and text constraints as the MCP tools.
 
 Work item state, labels and assignees can be returned as UUIDs or expanded
-objects. See the payload variants in `docs/plane-rest-v1.md`.
+objects.
 """
 
 from __future__ import annotations
