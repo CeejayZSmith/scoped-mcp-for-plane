@@ -181,9 +181,7 @@ async def test_list_work_items_filters_module_through_module_endpoint(server: Gu
             ("GET", f"/api/v1/workspaces/demo/projects/{PROJECT}/modules/"): page(
                 [{"id": MODULE, "name": "Q4 Hardening"}]
             ),
-            ("GET", f"/api/v1/workspaces/demo/projects/{PROJECT}/modules/{MODULE}/module-issues/"): page(
-                [WORK_ITEM]
-            ),
+            ("GET", f"/api/v1/workspaces/demo/projects/{PROJECT}/modules/{MODULE}/module-issues/"): page([WORK_ITEM]),
         }
     )
     token = as_token()
