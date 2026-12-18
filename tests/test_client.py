@@ -8,6 +8,8 @@ retry behaviour and error mapping. No network.
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from typing import Any
 
 import httpx2
@@ -18,7 +20,15 @@ from pydantic import ValidationError
 
 from app.config import Settings, Token
 from app.plane.client import PROJECTS, WORK_ITEMS, PlaneClient
-from app.plane.errors import PlaneAuthError, PlaneNotFound, PlaneRateLimited, PlaneUpstreamError
+from app.plane.errors import (
+    PlaneAuthError,
+    PlaneNotFound,
+    PlaneRateLimited,
+    PlaneResponseError,
+    PlaneTransportError,
+    PlaneUpstreamError,
+    PlaneValidationError,
+)
 
 
 def settings(**overrides: Any) -> Settings:
@@ -152,22 +162,52 @@ async def test_per_page_never_exceeds_the_maximum() -> None:
         (401, PlaneAuthError),
         (403, PlaneAuthError),
         (404, PlaneNotFound),
+        (400, PlaneValidationError),
+        (422, PlaneValidationError),
         (429, PlaneRateLimited),
         (418, PlaneUpstreamError),
+        (503, PlaneUpstreamError),
     ],
 )
 async def test_status_codes_map_to_typed_errors(status: int, expected: type[PlaneUpstreamError]) -> None:
-    plane, _ = client(lambda i, req: json_response(status, {"detail": "nope"}), retries=0)
-    with pytest.raises(expected):
-        await plane.list_projects()
-    await plane.aclose()
+    private = "private upstream data"
+    plane, recorder = client(lambda *_: json_response(status, {"detail": private}), retries=0)
+    async with plane:
+        with pytest.raises(expected) as caught:
+            await plane.list_projects()
+    assert caught.value.status_code == status
+    assert private not in str(caught.value)
+    assert len(recorder.requests) == 1
 
 
-async def test_error_message_prefers_detail() -> None:
-    plane, _ = client(lambda i, req: json_response(400, {"detail": "bad thing"}), retries=0)
-    with pytest.raises(PlaneUpstreamError, match="bad thing"):
-        await plane.list_projects()
-    await plane.aclose()
+@pytest.mark.parametrize(
+    ("status", "body", "reason"),
+    [
+        (302, "", "unexpected redirect"),
+        (200, "<html>private upstream data</html>", "malformed JSON"),
+        (200, "", "empty body"),
+        (204, "", "empty body"),
+        (200, '{"detail":"private upstream data"}', "unexpected JSON payload"),
+    ],
+)
+async def test_invalid_read_responses_are_typed_and_not_retried(status: int, body: str, reason: str) -> None:
+    plane, recorder = client(
+        lambda *_: httpx2.Response(status, text=body, headers={"Location": "https://private.example.test/"}),
+    )
+    async with plane:
+        with pytest.raises(PlaneResponseError, match=reason) as caught:
+            await plane.get_work_item(PROJECT, "i1")
+    assert caught.value.status_code == status
+    assert "private" not in str(caught.value)
+    assert len(recorder.requests) == 1
+
+
+async def test_delete_accepts_204() -> None:
+    plane, recorder = client(lambda *_: httpx2.Response(204))
+    async with plane:
+        await plane.delete_work_item(PROJECT, "i1")
+    (request,) = recorder.requests
+    assert request.method == "DELETE"
 
 
 async def test_transient_errors_are_retried_then_succeed(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -201,7 +241,20 @@ async def test_retry_budget_is_respected(monkeypatch: pytest.MonkeyPatch) -> Non
     assert len(recorder.requests) == 3
 
 
-async def test_retry_after_header_is_honoured(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("header", "delay"),
+    [("3", 3.0), ("date", 3.0), ("past date", 0.0), ("nan", 0.5), ("inf", 0.5), ("-1", 0.5), ("0.5", 0.5)],
+)
+async def test_retry_after_header_is_honoured(monkeypatch: pytest.MonkeyPatch, header: str, delay: float) -> None:
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return datetime(2026, 12, 13, tzinfo=tz)
+
+    monkeypatch.setattr("app.plane.client.datetime", Clock)
+    if header.endswith("date"):
+        seconds = 3 if header == "date" else -1
+        header = format_datetime(Clock.now(UTC) + timedelta(seconds=seconds), usegmt=True)
     slept: list[float] = []
 
     async def fake_sleep(delay: float) -> None:
@@ -211,13 +264,51 @@ async def test_retry_after_header_is_honoured(monkeypatch: pytest.MonkeyPatch) -
 
     def handler(index: int, request: httpx2.Request) -> httpx2.Response:
         if index == 0:
-            return json_response(429, {"detail": "slow down"}, headers={"retry-after": "3"})
+            return json_response(429, {"detail": "slow down"}, headers={"retry-after": header})
         return json_response(200, {"results": [], "next_page_results": False})
 
     plane, _ = client(handler)
     await plane.list_projects()
     await plane.aclose()
-    assert slept == [3.0]
+    assert slept == [delay]
+
+
+@pytest.mark.parametrize(
+    ("header", "sleeps"), [("86400", []), pytest.param("9" * 5000, [], id="overflow"), ("6", [6.0])]
+)
+async def test_retry_after_cannot_exceed_wait_budget(
+    monkeypatch: pytest.MonkeyPatch, header: str, sleeps: list[float]
+) -> None:
+    waited: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        waited.append(delay)
+
+    monkeypatch.setattr("app.plane.client.asyncio.sleep", fake_sleep)
+    plane, recorder = client(lambda *_: httpx2.Response(429, headers={"Retry-After": header}))
+    async with plane:
+        with pytest.raises(PlaneRateLimited, match="wait before trying again"):
+            await plane.list_projects()
+    assert waited == sleeps
+    assert len(recorder.requests) == len(sleeps) + 1
+
+
+async def test_read_timeout_retries_without_leaking_transport_details(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def no_sleep(delay: float) -> None:
+        return None
+
+    def timed_out(*_: Any) -> httpx2.Response:
+        raise httpx2.ReadTimeout("private transport data")
+
+    monkeypatch.setattr("app.plane.client.asyncio.sleep", no_sleep)
+    plane, recorder = client(timed_out)
+    async with plane:
+        with pytest.raises(PlaneTransportError, match="check the Plane connection") as caught:
+            await plane.list_projects()
+    assert len(recorder.requests) == 3
+    assert "private" not in caplog.text + str(caught.value)
 
 
 # --- writes -------------------------------------------------------------------

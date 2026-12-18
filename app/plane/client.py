@@ -15,9 +15,12 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Mapping
-from typing import Any
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+from typing import Any, overload
 
 import httpx2
+from pydantic import ValidationError
 
 from app.config import Settings
 from app.plane.errors import (
@@ -25,9 +28,14 @@ from app.plane.errors import (
     PlaneAuthError,
     PlaneNotFound,
     PlaneRateLimited,
+    PlaneResponseError,
+    PlaneTransportError,
     PlaneUpstreamError,
+    PlaneValidationError,
+    PlaneWriteUnconfirmed,
 )
 from app.plane.pagination import PER_PAGE_DEFAULT, PageFetcher, iter_pages
+from app.plane.schemas import Comment, Module, PlaneModel, WorkItem
 
 logger = logging.getLogger(__name__)
 
@@ -52,30 +60,48 @@ PROJECT_MEMBERS = "/projects/{project_id}/members/"
 ARCHIVED_WORK_ITEMS = "/projects/{project_id}/archived-issues/"
 
 # Status codes worth retrying: transient at the server or at the proxy.
-_RETRY_STATUS = frozenset({500, 502, 503, 504, 429})
+_RETRY_STATUS = frozenset({408, 429, 500, 502, 503, 504})
+_RETRY_TRANSPORT = (httpx2.TimeoutException, httpx2.NetworkError, httpx2.RemoteProtocolError)
+_BEFORE_SEND = (httpx2.ConnectError, httpx2.ConnectTimeout, httpx2.PoolTimeout, httpx2.UnsupportedProtocol)
+# Per HTTP request, including all of its retries. An upstream request to wait
+# longer ends the call rather than making us retry before Plane asked us to.
+_RETRY_WAIT_BUDGET = 10.0
 
 
-def _message_from(response: httpx2.Response) -> str:
+def _retry_delay(retry_after: str, fallback: float) -> float:
+    value = retry_after.strip()
+    if value.isascii() and value.isdecimal():
+        return float(value)
     try:
-        body = response.json()
-    except ValueError:
-        return response.text[:500] or f"HTTP {response.status_code}"
-    if isinstance(body, dict):
-        for key in ("error", "detail", "message"):
-            value = body.get(key)
-            if isinstance(value, str):
-                return value
-    return str(body)[:500]
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=UTC)
+        return max(0.0, (date - datetime.now(UTC)).total_seconds())
+    except (ValueError, OverflowError):
+        return fallback
 
 
-def classify_error(status_code: int, message: str) -> PlaneUpstreamError:
+def _status_error(status_code: int, *, read_only: bool) -> PlaneUpstreamError:
+    # Gateway and API errors can echo private request data. Report the status
+    # and our own guidance; never forward an upstream body or redirect target.
+    if 300 <= status_code < 400:
+        reason = "unexpected redirect; check the configured Plane API URL"
+        if not read_only:
+            return PlaneWriteUnconfirmed(status_code, reason)
+        return PlaneResponseError(status_code, reason)
     if status_code in (401, 403):
-        return PlaneAuthError(status_code, message)
+        return PlaneAuthError(status_code, "check the Plane API key and its permissions")
     if status_code == 404:
-        return PlaneNotFound(status_code, message)
+        return PlaneNotFound(status_code, "resource not found; check its ID and visibility in Plane")
     if status_code == 429:
-        return PlaneRateLimited(status_code, message)
-    return PlaneUpstreamError(status_code, message)
+        return PlaneRateLimited(status_code, "rate limit reached; wait before trying again")
+    if status_code in (400, 422):
+        return PlaneValidationError(status_code, "request validation failed; check the supplied fields and IDs")
+    if status_code == 408 or status_code >= 500:
+        if not read_only:
+            return PlaneWriteUnconfirmed(status_code, "Plane did not confirm the write")
+        return PlaneUpstreamError(status_code, "upstream failure; try again later")
+    return PlaneUpstreamError(status_code, "unexpected HTTP status from the Plane API")
 
 
 class PlaneClient:
@@ -99,6 +125,7 @@ class PlaneClient:
             headers=headers,
             timeout=settings.request_timeout_seconds,
             transport=transport,
+            follow_redirects=False,
         )
 
     async def __aenter__(self) -> PlaneClient:
@@ -113,45 +140,53 @@ class PlaneClient:
     def _url(self, path: str) -> str:
         return f"{self._settings.api_prefix}{path}"
 
-    async def _request(self, method: str, path: str, **kwargs: Any) -> Any:
-        attempts = self._settings.request_retries + 1
-        last: PlaneUpstreamError | None = None
-        for attempt in range(attempts):
+    @overload
+    async def _request(
+        self, method: str, path: str, *, response_model: type[PlaneModel], **kwargs: Any
+    ) -> dict[str, Any]: ...
+
+    @overload
+    async def _request(
+        self, method: str, path: str, *, allow_empty: bool = False, **kwargs: Any
+    ) -> object: ...
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        response_model: type[PlaneModel] | None = None,
+        allow_empty: bool = False,
+        **kwargs: Any,
+    ) -> Any:
+        read_only = method == "GET"
+        retries = self._settings.request_retries if read_only else 0
+        wait_remaining = _RETRY_WAIT_BUDGET
+        for attempt in range(1, retries + 2):
             try:
                 response = await self._http.request(method, self._url(path), **kwargs)
-            except httpx2.HTTPError as exc:
-                last = PlaneUpstreamError(0, f"transport error: {exc}")
-                logger.warning("plane request failed (attempt %d/%d): %s", attempt + 1, attempts, exc)
-                if attempt + 1 < attempts:
-                    await asyncio.sleep(0.2 * (attempt + 1))
-                    continue
-                raise last from exc
-
-            if response.status_code < 400:
-                if response.status_code == 204 or not response.content:
-                    return None
-                return response.json()
-
-            error = classify_error(response.status_code, _message_from(response))
-            if response.status_code in _RETRY_STATUS and attempt + 1 < attempts:
-                retry_after = response.headers.get("retry-after")
-                try:
-                    delay = float(retry_after) if retry_after else 0.5 * (attempt + 1)
-                except ValueError:
-                    delay = 0.5 * (attempt + 1)
-                logger.warning(
-                    "plane returned %s, retrying in %.1fs (attempt %d/%d)",
-                    response.status_code,
-                    delay,
-                    attempt + 1,
-                    attempts,
+            except httpx2.RequestError as exc:
+                if not read_only and not isinstance(exc, _BEFORE_SEND):
+                    raise PlaneWriteUnconfirmed(0, "The HTTP request ended without a usable response") from None
+                error: PlaneUpstreamError = PlaneTransportError(
+                    0, "HTTP request failed; check the Plane connection and try again"
                 )
-                await asyncio.sleep(delay)
-                last = error
-                continue
-            raise error
-        assert last is not None  # pragma: no cover - loop always raises or returns
-        raise last
+                retryable = isinstance(exc, _RETRY_TRANSPORT)
+                delay = 0.2 * attempt
+            else:
+                status = response.status_code
+                if 200 <= status < 300:
+                    return _decode_response(response, response_model, allow_empty=allow_empty, read_only=read_only)
+                error = _status_error(status, read_only=read_only)
+                retryable = status in _RETRY_STATUS
+                delay = _retry_delay(response.headers.get("retry-after", ""), 0.5 * attempt)
+
+            if not retryable or attempt > retries or delay > wait_remaining:
+                raise error
+            logger.warning("plane request failed (status %d); retrying in %.1fs", error.status_code, delay)
+            await asyncio.sleep(delay)
+            wait_remaining -= delay
+        raise AssertionError("request loop must return or raise")
 
     # --- list endpoints ----------------------------------------------------
 
@@ -174,10 +209,16 @@ class PlaneClient:
         """Read one page, even on a large workspace. Never return project data."""
         data = await self._request("GET", PROJECTS, params={"per_page": 1})
         if not isinstance(data, dict) or not isinstance(data.get("results"), list):
-            raise PlaneUpstreamError(200, "unexpected projects response")
+            raise PlaneResponseError(200, "unexpected projects response: expected a paginated collection")
 
     async def list_modules(self, project_id: str) -> list[dict[str, Any]]:
-        return await self.list_all(MODULES.format(project_id=project_id))
+        rows = await self.list_all(MODULES.format(project_id=project_id))
+        try:
+            for row in rows:
+                Module.model_validate(row)
+        except ValidationError:
+            raise PlaneResponseError(0, "unexpected module payload") from None
+        return rows
 
     async def list_states(self, project_id: str) -> list[dict[str, Any]]:
         return await self.list_all(STATES.format(project_id=project_id))
@@ -205,32 +246,32 @@ class PlaneClient:
     # --- single resources --------------------------------------------------
 
     async def get_work_item(self, project_id: str, issue_id: str) -> dict[str, Any]:
-        result = await self._request("GET", WORK_ITEM.format(project_id=project_id, issue_id=issue_id))
-        if not isinstance(result, dict):
-            raise PlaneUpstreamError(0, "unexpected work item payload")
-        return result
+        return await self._request(
+            "GET", WORK_ITEM.format(project_id=project_id, issue_id=issue_id), response_model=WorkItem
+        )
 
     # --- writes --------------------------------------------------------------
 
     async def create_work_item(self, project_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
-        result = await self._request("POST", WORK_ITEMS.format(project_id=project_id), json=dict(body))
-        if not isinstance(result, dict):
-            raise PlaneUpstreamError(0, "unexpected create response")
-        return result
+        return await self._request(
+            "POST", WORK_ITEMS.format(project_id=project_id), response_model=WorkItem, json=dict(body)
+        )
 
     async def update_work_item(self, project_id: str, issue_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
-        result = await self._request(
-            "PATCH", WORK_ITEM.format(project_id=project_id, issue_id=issue_id), json=dict(body)
+        return await self._request(
+            "PATCH",
+            WORK_ITEM.format(project_id=project_id, issue_id=issue_id),
+            response_model=WorkItem,
+            json=dict(body),
         )
-        if not isinstance(result, dict):
-            raise PlaneUpstreamError(0, "unexpected update response")
-        return result
 
     async def create_comment(self, project_id: str, issue_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
-        result = await self._request("POST", COMMENTS.format(project_id=project_id, issue_id=issue_id), json=dict(body))
-        if not isinstance(result, dict):
-            raise PlaneUpstreamError(0, "unexpected comment response")
-        return result
+        return await self._request(
+            "POST",
+            COMMENTS.format(project_id=project_id, issue_id=issue_id),
+            response_model=Comment,
+            json=dict(body),
+        )
 
     async def archive_work_item(self, project_id: str, issue_id: str) -> dict[str, Any]:
         return await self._change_archive("POST", project_id, issue_id, "archive this work item")
@@ -241,10 +282,15 @@ class PlaneClient:
     async def _change_archive(self, method: str, project_id: str, issue_id: str, operation: str) -> dict[str, Any]:
         path = ARCHIVE.format(project_id=project_id, issue_id=issue_id)
         try:
-            await self._request(method, path)
+            await self._request(method, path, allow_empty=True)
         except PlaneUpstreamError as exc:
             if exc.status_code in (404, 405):
                 raise ArchiveUnavailable(exc.status_code, operation) from exc
+            if method == "POST" and isinstance(exc, PlaneValidationError):
+                raise PlaneValidationError(
+                    exc.status_code,
+                    "archive request rejected; check that the item is in a completed or cancelled state",
+                ) from exc
             raise
         return await self.get_work_item(project_id, issue_id)
 
@@ -259,7 +305,7 @@ class PlaneClient:
             else:
                 issue_id = _module_work_item_id(row)
                 if issue_id is None:
-                    raise PlaneUpstreamError(0, "unexpected module membership payload: missing work item ID")
+                    raise PlaneResponseError(0, "unexpected module membership payload: missing work item ID")
                 items.append(await self.get_work_item(project_id, issue_id))
         return items
 
@@ -284,12 +330,12 @@ class PlaneClient:
     async def add_work_item_to_module(self, project_id: str, module_id: str, issue_id: str) -> None:
         """Create the module↔issue relation. Membership is not an issue field."""
         path = MODULE_ISSUES.format(project_id=project_id, module_id=module_id)
-        await self._request("POST", path, json={"issues": [issue_id]})
+        await self._request("POST", path, allow_empty=True, json={"issues": [issue_id]})
 
     async def remove_work_item_from_module(self, project_id: str, module_id: str, issue_id: str) -> None:
         """Delete the module↔issue relation. The work item itself is untouched."""
         path = MODULE_ISSUE.format(project_id=project_id, module_id=module_id, issue_id=issue_id)
-        await self._request("DELETE", path)
+        await self._request("DELETE", path, allow_empty=True)
 
     async def delete_work_item(self, project_id: str, issue_id: str) -> None:
         """Delete a work item.
@@ -298,7 +344,37 @@ class PlaneClient:
         confirm the item is gone rather than trusting the status alone
         (NOTES.md, F8).
         """
-        await self._request("DELETE", WORK_ITEM.format(project_id=project_id, issue_id=issue_id))
+        await self._request("DELETE", WORK_ITEM.format(project_id=project_id, issue_id=issue_id), allow_empty=True)
+
+
+def _decode_response(
+    response: httpx2.Response,
+    model: type[PlaneModel] | None,
+    *,
+    allow_empty: bool,
+    read_only: bool,
+) -> Any:
+    if response.status_code == 204 or not response.content:
+        if allow_empty:
+            return None
+        reason = "expected a JSON response but received an empty body"
+    else:
+        try:
+            data = response.json()
+        except (ValueError, RecursionError):
+            reason = "received malformed JSON"
+        else:
+            if model is None:
+                return data
+            try:
+                model.model_validate(data)
+            except ValidationError:
+                reason = "received an unexpected JSON payload"
+            else:
+                return data
+    if read_only:
+        raise PlaneResponseError(response.status_code, reason)
+    raise PlaneWriteUnconfirmed(response.status_code, reason)
 
 
 def _module_work_item_id(row: Mapping[str, Any]) -> str | None:

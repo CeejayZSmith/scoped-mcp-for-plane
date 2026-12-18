@@ -12,11 +12,11 @@ from typing import Annotated, Any
 
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
-from pydantic import Field
+from pydantic import Field, ValidationError
 
 from app.config import Settings, Token
 from app.mcp.server import GuardedServer, current_user
-from app.plane.errors import PlaneError, ProjectNotAllowed
+from app.plane.errors import PlaneError
 from app.plane.schemas import LabelRef, MemberRef, Module, Project, ResourceId, StateRef, WorkItem
 from app.services import reads
 
@@ -57,8 +57,10 @@ async def _guard(settings: Settings, token: Token, call: Any) -> Any:
     """Run a service call, translating upstream and policy errors for the model."""
     try:
         return await call
-    except (ProjectNotAllowed, PlaneError) as exc:
+    except PlaneError as exc:
         raise ToolError(str(exc)) from exc
+    except ValidationError:
+        raise ToolError("Plane returned an unexpected JSON payload for this read") from None
 
 
 def register_read_tools(server: GuardedServer, settings: Settings) -> None:

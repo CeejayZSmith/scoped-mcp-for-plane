@@ -161,12 +161,12 @@ async def test_restore_deletes_the_archive_route(server: GuardedServer, upstream
 async def test_archive_preserves_a_workflow_validation_error(
     server: GuardedServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An archive-capable upstream's validation message should reach the caller."""
+    """An archive validation error keeps the workflow guidance without echoing Plane's body."""
     seen: list[httpx2.Request] = []
 
     async def handler(request: httpx2.Request) -> httpx2.Response:
         seen.append(request)
-        return httpx2.Response(400, json={"error": "Can only archive completed or cancelled state group issue"})
+        return httpx2.Response(400, json={"error": "private upstream details"})
 
     from app.plane.client import PlaneClient
 
@@ -178,6 +178,7 @@ async def test_archive_preserves_a_workflow_validation_error(
     result = await call_as(server, "maintainer", "archive_work_item", {"project_id": PROJECT, "issue_id": ISSUE})
     assert result.is_error
     assert "completed or cancelled" in (result.content[0].text or "")
+    assert "private upstream details" not in (result.content[0].text or "")
 
 
 @pytest.mark.parametrize(

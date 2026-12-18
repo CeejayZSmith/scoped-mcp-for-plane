@@ -124,6 +124,29 @@ async def test_list_projects_is_intersected_with_the_allowlist(server: GuardedSe
     assert names == ["Demo Product"]
 
 
+@pytest.mark.parametrize(
+    ("rows", "message"),
+    [
+        (["private upstream data"], "expected an array of objects"),
+        ([{"id": PROJECT, "name": ["private upstream data"]}], "unexpected JSON payload"),
+    ],
+)
+async def test_list_projects_rejects_invalid_upstream_rows(
+    server: GuardedServer, patched: Any, rows: list[Any], message: str
+) -> None:
+    upstream = patched({("GET", "/api/v1/workspaces/demo/projects/"): page(rows)})
+    token = as_token()
+    try:
+        async with Client(server) as c:
+            result = await c.call_tool("list_projects", {})
+    finally:
+        reset(token)
+    assert result.is_error
+    assert message in result.content[0].text
+    assert "private upstream data" not in result.content[0].text
+    assert len(upstream.requests) == 1
+
+
 async def test_list_projects_refuses_a_project_outside_the_allowlist(server: GuardedServer, patched: Any) -> None:
     upstream = patched({("GET", f"/api/v1/workspaces/demo/projects/{OTHER_PROJECT}/modules/"): page([])})
     token = as_token()

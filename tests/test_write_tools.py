@@ -593,9 +593,17 @@ async def test_create_into_an_unknown_module_is_refused_before_creating(
     assert not any(r.method == "POST" and r.url.path.endswith("/issues/") for r in upstream.requests)
 
 
-@pytest.mark.parametrize("grant", ["maintainer", "developer"])
+@pytest.mark.parametrize(
+    ("grant", "status", "cleaned_up"),
+    [("maintainer", 400, True), ("developer", 400, False), ("maintainer", 500, False)],
+)
 async def test_cleanup_of_a_partial_create_requires_delete_permission(
-    server: GuardedServer, upstream: Upstream, monkeypatch: pytest.MonkeyPatch, grant: str
+    server: GuardedServer,
+    upstream: Upstream,
+    monkeypatch: pytest.MonkeyPatch,
+    grant: str,
+    status: int,
+    cleaned_up: bool,
 ) -> None:
     """Recovery cannot exercise a permission the caller does not have."""
     from app.plane.client import PlaneClient
@@ -609,7 +617,7 @@ async def test_cleanup_of_a_partial_create_requires_delete_permission(
             created.append(ISSUE)
             return httpx2.Response(201, json={"id": ISSUE, "name": "x"})
         if "/module-issues/" in request.url.path and request.method == "POST":
-            return httpx2.Response(500, json={"detail": "relation write failed"})
+            return httpx2.Response(status, json={"detail": "relation write failed"})
         if request.method == "DELETE" and request.url.path.endswith(f"/issues/{ISSUE}/"):
             deleted.append(ISSUE)
             return httpx2.Response(204)
@@ -627,8 +635,50 @@ async def test_cleanup_of_a_partial_create_requires_delete_permission(
     result = await call(server, grant, "create_work_item", {"project_id": PROJECT, "name": "x", "module_id": MODULE})
     assert result.is_error
     assert created == [ISSUE]
-    if grant == "maintainer":
+    if cleaned_up:
         assert deleted == [ISSUE]
     else:
         assert not deleted
-        assert ISSUE in result.content[0].text and "work_item:delete" in result.content[0].text
+        text = result.content[0].text
+        assert ISSUE in text
+        assert ("before retrying" if status == 500 else "work_item:delete") in text
+
+
+@pytest.mark.parametrize("tool", ["create_work_item", "create_comment"])
+@pytest.mark.parametrize("failure", ["timeout", "503", "429", "malformed", "empty", "invalid object", "redirect"])
+async def test_failed_write_is_sent_once_and_returns_a_safe_mcp_error(
+    server: GuardedServer, upstream: Upstream, monkeypatch: pytest.MonkeyPatch, tool: str, failure: str
+) -> None:
+    private = "private upstream data"
+    replies = {
+        "503": httpx2.Response(503, text=private),
+        "429": httpx2.Response(429, json={"detail": private}),
+        "malformed": httpx2.Response(201, text=private),
+        "empty": httpx2.Response(204),
+        "invalid object": httpx2.Response(201, json={"name": private}),
+        "redirect": httpx2.Response(307, headers={"Location": "https://private.example.test"}),
+    }
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        upstream.requests.append(request)
+        if failure == "timeout":
+            raise httpx2.ReadTimeout(private)
+        return replies[failure]
+
+    monkeypatch.setattr(upstream, "handle", handler)
+    args = {"project_id": PROJECT}
+    if tool == "create_work_item":
+        args["name"] = "Created exactly once"
+    else:
+        args.update(issue_id=ISSUE, comment_html="<p>Posted exactly once</p>")
+    result = await call(server, "maintainer", tool, args)
+    assert result.is_error
+    text = result.content[0].text
+    assert "private" not in text
+    if failure == "429":
+        assert "rate limit" in text
+    else:
+        assert "write may have succeeded" in text
+        assert "Check Plane" in text and "before retrying" in text
+    (request,) = upstream.requests
+    assert request.method == "POST"

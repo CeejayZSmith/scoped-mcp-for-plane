@@ -76,10 +76,10 @@ class PermissionDenied(PlaneConfigError):
 
 
 class PlaneUpstreamError(PlaneError):
-    """Plane answered with a non-success status."""
+    """The upstream request or response could not be used."""
 
     def __init__(self, status_code: int, message: str) -> None:
-        super().__init__(f"Plane returned {status_code}: {message}")
+        super().__init__(f"Plane returned {status_code}: {message}" if status_code else f"Plane: {message}")
         self.status_code = status_code
         self.message = message
 
@@ -105,3 +105,26 @@ class ArchiveUnavailable(PlaneUpstreamError):
 
 class PlaneRateLimited(PlaneUpstreamError):
     """Plane asked us to slow down (429)."""
+
+
+class PlaneValidationError(PlaneUpstreamError):
+    """Plane rejected the request data."""
+
+
+class PlaneTransportError(PlaneUpstreamError):
+    """The HTTP client could not complete the request."""
+
+
+class PlaneResponseError(PlaneUpstreamError):
+    """Plane returned an unexpected status or unusable payload."""
+
+
+class PlaneWriteUnconfirmed(PlaneUpstreamError):
+    """A mutation may have taken effect even though its outcome is unknown."""
+
+    def __init__(self, status_code: int, reason: str) -> None:
+        super().__init__(
+            status_code,
+            f"{reason}. The write may have succeeded. Check Plane to see whether the change "
+            "was applied before retrying.",
+        )

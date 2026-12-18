@@ -25,7 +25,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Mapping
 from typing import Any, Protocol
 
-from app.plane.errors import PlaneUpstreamError
+from app.plane.errors import PlaneResponseError
 
 # Plane accepts at most 100 items per page. Values above this are clamped by the
 # server; zero and negative values crash it with a 500, so we never send them.
@@ -36,8 +36,14 @@ PER_PAGE_DEFAULT = 100
 DEFAULT_MAX_PAGES = 100
 
 
-class PaginationError(PlaneUpstreamError):
+class PaginationError(PlaneResponseError):
     """The upstream paginated envelope cannot be interpreted."""
+
+
+def _object_rows(rows: Any) -> list[dict[str, Any]]:
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise PaginationError(0, "unexpected list response: expected an array of objects")
+    return rows
 
 
 def _flatten(grouped: Any) -> list[dict[str, Any]]:
@@ -51,21 +57,22 @@ def _flatten(grouped: Any) -> list[dict[str, Any]]:
     normal possibility even though we never ask for it, so it must not crash.
     """
     if isinstance(grouped, list):
-        return [row for row in grouped if isinstance(row, dict)]
+        return _object_rows(grouped)
     if not isinstance(grouped, Mapping):
-        raise PaginationError(0, f"unexpected `results` of type {type(grouped).__name__}")
+        raise PaginationError(0, "unexpected list response: expected an array or grouped results")
 
     rows: list[dict[str, Any]] = []
     for bucket in grouped.values():
-        if not isinstance(bucket, Mapping):
-            continue
-        inner = bucket.get("results", [])
+        if not isinstance(bucket, Mapping) or "results" not in bucket:
+            raise PaginationError(0, "unexpected list response: invalid results group")
+        inner = bucket["results"]
         if isinstance(inner, Mapping):
             for sub in inner.values():
-                if isinstance(sub, Mapping):
-                    rows.extend(row for row in sub.get("results", []) if isinstance(row, dict))
+                if not isinstance(sub, Mapping) or "results" not in sub:
+                    raise PaginationError(0, "unexpected list response: invalid results subgroup")
+                rows.extend(_object_rows(sub["results"]))
         else:
-            rows.extend(row for row in inner if isinstance(row, dict))
+            rows.extend(_object_rows(inner))
     return rows
 
 

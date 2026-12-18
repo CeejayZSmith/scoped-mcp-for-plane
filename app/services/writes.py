@@ -26,6 +26,7 @@ from app.plane.errors import (
     PlaneError,
     PlaneNotFound,
     PlaneUpstreamError,
+    PlaneWriteUnconfirmed,
     StateNotApplied,
 )
 from app.plane.schemas import CreateComment, CreateWorkItem, UpdateWorkItem, WorkItem
@@ -75,6 +76,8 @@ async def create_work_item(
                 # Membership is a relation, set by its own call, not an issue
                 # field (NOTES.md F10).
                 await _assign_module(plane, project_id, module_id, item_id)
+            except PlaneWriteUnconfirmed as exc:
+                raise ModuleNotApplied(f"Work item {item_id} was created. Module assignment: {exc}") from exc
             except PlaneError as exc:
                 if not token.can("work_item:delete"):
                     raise ModuleNotApplied(
