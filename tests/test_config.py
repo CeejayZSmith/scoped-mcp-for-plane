@@ -37,6 +37,7 @@ def minimal_config(**token_overrides: Any) -> dict[str, Any]:
     }
     token.update(token_overrides)
     return {
+        "plane": {"url": "https://plane.example.test", "workspace_slug": "demo"},
         "upstreams": {"default": {"plane_key_ref": "agent", "states": ["Backlog", "Todo", "In Progress"]}},
         "tokens": {"open-webui": token},
     }
@@ -51,10 +52,47 @@ def resolver(tmp_path: Path, environ: dict[str, str]) -> SecretResolver:
 # --- config file -------------------------------------------------------------
 
 
-def test_a_missing_file_falls_back_to_defaults(tmp_path: Path) -> None:
-    config = load_config_file(tmp_path / "absent.json", environ={})
-    assert "default" in config.upstreams
-    assert config.plane.url.endswith(".invalid")
+def test_missing_policy_fails_even_with_matching_secrets(tmp_path: Path) -> None:
+    env = {"PLANE_KEY__AGENT": "key", "MCP_TOKEN__open-webui": TOKEN}
+    with pytest.raises(ConfigError, match="missing configuration"):
+        load_settings(tmp_path / "absent.json", environ=env, resolver=resolver(tmp_path, env))
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("url", None),
+        ("workspace_slug", None),
+        ("url", "plane.example.test"),
+        ("url", "ftp://host"),
+        ("url", "https://"),
+        ("url", "https://user:pass@host"),
+        ("url", "https://host/api/v1"),
+        ("url", "https://host//"),
+        ("url", "http://host?"),
+        ("url", "https://host#frag"),
+        ("url", "http://host:65536"),
+        ("url", "http://host:0"),
+        ("url", "http://[::x]"),
+        ("url", "https://bad host"),
+        ("url", "https://host\\path"),
+        ("host_header", "https://proxy"),
+        ("host_header", "host\r\nOther: yes"),
+        ("host_header", ""),
+        ("workspace_slug", "../test"),
+        ("workspace_slug", "one%2ftwo"),
+        ("workspace_slug", "two words"),
+        ("workspace_slug", ""),
+    ],
+)
+def test_bad_connection_fails_before_resolving_secrets(tmp_path: Path, field: str, value: str | None) -> None:
+    data = minimal_config()
+    if value is None:
+        del data["plane"][field]
+    else:
+        data["plane"][field] = value
+    with pytest.raises(ConfigError, match=rf"plane\.{field}"):
+        load_settings(write_config(tmp_path, data), resolver=resolver(tmp_path, {}))
 
 
 def test_the_config_path_can_come_from_the_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -158,6 +196,7 @@ def test_a_roles_config_resolves_every_reference(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     data: dict[str, Any] = {
+        "plane": {"url": "http://plane:8080", "workspace_slug": "demo"},
         "upstreams": {
             "coder": {"plane_key_ref": "coder", "states": ["Backlog", "Todo"]},
             "reviewer": {"plane_key_ref": "reviewer", "states": ["*"]},
@@ -238,17 +277,18 @@ def test_a_shared_tokens_file_resolves_every_reference(tmp_path: Path) -> None:
     assert resolved.token("open-webui").get_secret_value() == TOKEN
 
 
-def test_the_default_config_without_a_token_secret_aborts(tmp_path: Path) -> None:
-    """The shipped default names one token; no secret for it means no startup."""
-    with pytest.raises(ConfigError):
-        load_settings(tmp_path / "absent.json", environ={}, resolver=resolver(tmp_path, {}))
+def test_plane_block_is_required(tmp_path: Path) -> None:
+    data = minimal_config()
+    del data["plane"]
+    with pytest.raises(ConfigError, match="plane"):
+        load_config_file(write_config(tmp_path, data))
 
 
 # --- the defaults are safe ---------------------------------------------------
 
 
-def test_default_upstream_states_exclude_completion() -> None:
-    config = load_config_file(Path("/does/not/exist"), environ={})
+def test_example_upstream_states_exclude_completion() -> None:
+    config = load_config_file(Path(__file__).resolve().parents[1] / "config.example.json", environ={})
     states = config.upstreams["default"].states
     assert "Done" not in states
     assert "In Progress" in states

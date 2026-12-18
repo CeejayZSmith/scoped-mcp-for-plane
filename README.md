@@ -166,7 +166,7 @@ client and use it. Lose it, and rerun `./setup.sh`.
 
 ```json
 {
-  "plane": { "url": "https://plane.example.com", "host_header": "plane.example.com", "workspace_slug": "example" },
+  "plane": { "url": "https://plane.example.com", "workspace_slug": "example" },
   "mcp_allowed_hosts": ["plane-mcp", "plane-mcp:*", "127.0.0.1:8000", "localhost:8000"],
   "log_level": "INFO",
   "upstreams": {
@@ -181,7 +181,8 @@ client and use it. Lose it, and rerun `./setup.sh`.
 
 | Field | Required | Meaning |
 |---|---|---|
-| `plane.url`, `plane.host_header`, `plane.workspace_slug` | set these | Plane origin, proxy host and workspace. Set `PLANE_HOST_HEADER` during setup for a host override. |
+| `plane.url`, `plane.workspace_slug` | yes | [Plane API origin and workspace](docs/deployment.md#plane-connection) |
+| `plane.host_header` | no | Override the outbound Host only for a virtual host proxy |
 | `mcp_allowed_hosts` | no | Accepted `Host` values (421 otherwise) |
 | `log_level` | no | `INFO` |
 | `upstreams.<name>.plane_key_ref` | yes | The secret name holding this upstream's Plane key |
@@ -193,10 +194,7 @@ client and use it. Lose it, and rerun `./setup.sh`.
 | `tokens.<ref>.upstream` | no | Which upstream to act as; omit only if an upstream is named `default` |
 | `tokens.<ref>.projects` | yes | Project UUIDs, or `["*"]` to defer to the Plane key |
 
-`["*"]` must be the only element when used. A missing `config.json` falls back
-to the built-in default (one `default` upstream, stock states except completion,
-one `open-webui` token); startup then still fails closed until that token has a
-secret.
+`["*"]` must be the only element when used. A missing `config.json` stops startup.
 
 ### Secrets
 

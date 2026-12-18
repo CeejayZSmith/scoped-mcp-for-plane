@@ -160,6 +160,8 @@ async def test_importing_the_app_writes_nothing_outside_tmp(monkeypatch: pytest.
 
     project = PROJECT
     settings = Settings(
+        plane_base_url="https://api.example.test",
+        plane_workspace_slug="demo",
         upstreams={"default": Upstream(plane_key=SecretStr("k"), states=["*"])},
         tokens={"tok_" + "a" * 40: Token(name="owui", grant="maintainer", projects=[project])},
     )

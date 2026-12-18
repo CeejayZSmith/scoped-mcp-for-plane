@@ -88,15 +88,13 @@ class PlaneClient:
         transport: httpx2.AsyncBaseTransport | None = None,
     ) -> None:
         self._settings = settings
-        headers = {
-            # Required when addressing the proxy by container name; set here and
-            # nowhere else so it cannot drift.
-            "Host": settings.plane_host_header,
-            "X-API-Key": api_key,
-            "Accept": "application/json",
-        }
+        headers = {"X-API-Key": api_key, "Accept": "application/json"}
+        # Let the HTTP client derive Host (including nonstandard ports) unless
+        # the operator explicitly selects a reverse proxy's virtual host.
+        if settings.plane_host_header is not None:
+            headers["Host"] = settings.plane_host_header
         self._http = httpx2.AsyncClient(
-            base_url=settings.plane_base_url.rstrip("/"),
+            base_url=settings.plane_base_url,
             headers=headers,
             timeout=settings.request_timeout_seconds,
             transport=transport,

@@ -57,6 +57,26 @@ def client(handler: Any, *, retries: int = 2) -> tuple[PlaneClient, Recorder]:
 # --- wire format -------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("url", "override", "host"),
+    [
+        ("https://api.plane.so/", None, "api.plane.so"),
+        ("https://plane.example.test:8443", None, "plane.example.test:8443"),
+        ("http://[::1]:8080/", None, "[::1]:8080"),
+        ("http://gateway:8080", "plane.example.test:9443", "plane.example.test:9443"),
+    ],
+)
+async def test_origin_and_virtual_host(url: str, override: str | None, host: str) -> None:
+    config = settings(plane_base_url=url, plane_workspace_slug="team-1", plane_host_header=override)
+    recorder = Recorder(lambda *_: json_response(200, {"results": [], "next_page_results": False}))
+    async with PlaneClient(config, api_key="test-key", transport=recorder) as plane:
+        await plane.list_projects()
+    (request,) = recorder.requests
+    assert str(request.url).split("?")[0] == url.rstrip("/") + "/api/v1/workspaces/team-1/projects/"
+    assert request.headers["host"] == host
+    assert host not in config.plane_mcp_allowed_hosts
+
+
 async def test_host_header_and_api_key_are_sent() -> None:
     plane, recorder = client(lambda i, req: json_response(200, {"results": [], "next_page_results": False}))
     await plane.list_projects()

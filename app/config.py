@@ -29,6 +29,8 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+from ipaddress import IPv4Address, IPv6Address
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -309,12 +311,38 @@ class Token(BaseModel):
 # --- the config file ---------------------------------------------------------
 
 DEFAULT_CONFIG_FILE = Path("config.json")
-# The quick-start setup writes here; a missing file falls back to these values.
-_DEFAULT_PLANE_URL = "https://plane.invalid"
-_DEFAULT_HOST_HEADER = "plane.invalid"
-_DEFAULT_WORKSPACE_SLUG = "example"
 _DEFAULT_MCP_HOSTS = ["plane-mcp", "plane-mcp:*", "127.0.0.1:8000", "localhost:8000"]
-_DEFAULT_AGENT_STATES = ["Backlog", "Todo", "In Progress"]
+
+
+def _authority(value: str) -> str:
+    """Accept a single HTTP authority, without userinfo or URL components."""
+    match = re.fullmatch(r"(\[[0-9a-fA-F:.]+\]|[a-zA-Z0-9._-]+)(?::([0-9]{1,5}))?", value)
+    if not match:
+        raise ValueError("expected a hostname or IP address and optional port")
+    host, port = match.groups()
+    if port and not 1 <= int(port) <= 65535:
+        raise ValueError("port must be between 1 and 65535")
+    if host.startswith("["):
+        IPv6Address(host[1:-1])
+    elif re.fullmatch(r"[0-9.]+", host):
+        IPv4Address(host)
+    elif len(host) > 253 or any(
+        not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9])?", part) for part in host.split(".")
+    ):
+        raise ValueError("invalid hostname")
+    return value
+
+
+def _origin(value: str) -> str:
+    scheme, _, authority = value.removesuffix("/").partition("://")
+    if scheme.lower() not in {"http", "https"}:
+        raise ValueError("expected an http:// or https:// origin without a path")
+    return f"{scheme.lower()}://{_authority(authority)}"
+
+
+Origin = Annotated[str, AfterValidator(_origin)]
+HostHeader = Annotated[str, AfterValidator(_authority)]
+WorkspaceSlug = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]+$")]
 
 
 class PlaneUpstreamRef(BaseModel):
@@ -344,9 +372,9 @@ class PlaneConfig(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    url: NonBlank = _DEFAULT_PLANE_URL
-    host_header: NonBlank = _DEFAULT_HOST_HEADER
-    workspace_slug: NonBlank = _DEFAULT_WORKSPACE_SLUG
+    url: Origin
+    host_header: HostHeader | None = None
+    workspace_slug: WorkspaceSlug
 
 
 class ConfigFile(BaseModel):
@@ -354,7 +382,7 @@ class ConfigFile(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    plane: PlaneConfig = Field(default_factory=PlaneConfig)
+    plane: PlaneConfig
     mcp_allowed_hosts: list[NonBlank] = Field(default_factory=lambda: list(_DEFAULT_MCP_HOSTS))
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     upstreams: dict[NonBlank, PlaneUpstreamRef] = Field(min_length=1)
@@ -375,39 +403,15 @@ class ConfigFile(BaseModel):
             )
         return self
 
-    @classmethod
-    def default(cls) -> ConfigFile:
-        """The configuration a quick-start install gets when it edits nothing.
-
-        One upstream named `agent` covering the stock Plane states except
-        completion, and one token named `open-webui` whose bearer value the
-        setup script generates. It is not loadable as-is: the token reference
-        has no secret until the setup script writes one, so startup fails
-        closed rather than running with no token.
-        """
-        return cls.model_validate(
-            {
-                "upstreams": {"default": {"plane_key_ref": "agent", "states": _DEFAULT_AGENT_STATES}},
-                "tokens": {
-                    "open-webui": {
-                        "token_ref": "open-webui",
-                        "name": "open-webui",
-                        "grant": "developer",
-                        "projects": [WILDCARD],
-                    }
-                },
-            }
-        )
-
 
 class Settings(BaseModel):
     """Resolved configuration: the file's policy plus resolved secrets."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    plane_base_url: NonBlank = _DEFAULT_PLANE_URL
-    plane_host_header: NonBlank = _DEFAULT_HOST_HEADER
-    plane_workspace_slug: NonBlank = _DEFAULT_WORKSPACE_SLUG
+    plane_base_url: Origin
+    plane_host_header: HostHeader | None = None
+    plane_workspace_slug: WorkspaceSlug
     plane_mcp_allowed_hosts: list[NonBlank] = Field(default_factory=lambda: list(_DEFAULT_MCP_HOSTS))
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     request_timeout_seconds: float = Field(default=30.0, gt=0)
@@ -525,23 +529,16 @@ def load_config_file(
     *,
     environ: dict[str, str] | None = None,
 ) -> ConfigFile:
-    """Read `config.json`, or the built-in defaults when the file is absent.
-
-    The path may also come from `PLANE_CONFIG_FILE`. Fail-closed: a file that
-    exists but cannot be parsed aborts; it is never silently ignored.
-    """
+    """Load explicit policy from a file, optionally selected by PLANE_CONFIG_FILE."""
     import os
 
     source = environ if environ is not None else os.environ
     chosen = path or Path(source.get("PLANE_CONFIG_FILE", DEFAULT_CONFIG_FILE))
     if not chosen.is_file():
-        try:
-            return ConfigFile.default()
-        except ValidationError as exc:
-            raise ConfigError(f"the built-in default config is invalid: {exc}") from exc
+        raise ConfigError(f"missing configuration file {chosen}; run setup or restore your configuration")
     try:
         raw: Any = json.loads(chosen.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise ConfigError(f"cannot read {chosen}: {exc}") from exc
     try:
         return ConfigFile.model_validate(raw)
