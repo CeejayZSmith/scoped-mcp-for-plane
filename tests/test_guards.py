@@ -1,56 +1,25 @@
 """Tests for configuration parsing and the security rules it enforces.
 
-Everything here is offline: no network, no real Plane instance.
+Everything here is offline: no network, no real Plane instance. The file and
+secret loading path is covered in `test_config.py`; this module covers the rules
+themselves against directly-built `Settings`.
 """
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
 from typing import Any
 
 import httpx2
 import pytest
+from conftest import AGENT_TOKEN, OTHER_PROJECT, OWUI_TOKEN, PROJECT, build_settings, upstream
 from pydantic import ValidationError
 from starlette.types import Receive, Scope, Send
 
 from app import auth
-from app.config import GRANTS, PERMISSIONS, ConfigError, Settings, Token, load_settings
-from app.plane.errors import PermissionDenied, ProjectNotAllowed, StateGroupForbidden
+from app.config import GRANTS, PERMISSIONS, Settings, Token, Upstream
+from app.plane.errors import PermissionDenied, ProjectNotAllowed, StateNotInAllowlist
 
-PROJECT = "11111111-1111-4111-8111-111111111111"
-OTHER_PROJECT = "ffffffff-0000-0000-0000-000000000000"
-
-OWUI_TOKEN = "tok_owui_" + "a" * 40
-AGENT_TOKEN = "tok_agent_" + "b" * 40
-
-
-def tokens(**overrides: object) -> dict[str, Any]:
-    """A complete, valid PLANE_TOKENS object. Override pieces to break one thing."""
-    base: dict[str, Any] = {
-        "upstreams": {"default": {"plane_key": "plane-key"}, "review": {"plane_key": "review-key"}},
-        "tokens": {
-            OWUI_TOKEN: {"name": "open-webui", "grant": "maintainer", "projects": [PROJECT]},
-            AGENT_TOKEN: {"name": "readonly-agent", "grant": "observer", "projects": [PROJECT, OTHER_PROJECT]},
-        },
-    }
-    base.update(overrides)
-    return base
-
-
-def env(**overrides: object) -> dict[str, object]:
-    base: dict[str, object] = {
-        "plane_allowed_projects": [PROJECT],
-        "plane_tokens": tokens(),
-    }
-    base.update(overrides)
-    return base
-
-
-def make_settings(**overrides: object) -> Settings:
-    # _env_file=None stops the developer's own .env leaking into tests.
-    kwargs: dict[str, Any] = {"_env_file": None, **env(**overrides)}
-    return Settings(**kwargs)
+WILDCARD_TOKEN = "tok_wild_" + "c" * 40
 
 
 def make_token(**overrides: object) -> Token:
@@ -60,136 +29,94 @@ def make_token(**overrides: object) -> Token:
     # relying on "exactly one of" to reject the helper's own default.
     if "permissions" not in fields and "grant" not in fields:
         fields["grant"] = "observer"
-    elif "permissions" in fields:
+    elif "permissions" in fields and "grant" not in overrides:
         fields.pop("grant", None)
     return Token.model_validate(fields)
+
+
+def make_upstream(**overrides: object) -> Upstream:
+    fields: dict[str, Any] = {"plane_key": "k", "states": ["Todo"]}
+    fields.update(overrides)
+    return Upstream.model_validate(fields)
+
+
+def make_settings(**overrides: Any) -> Settings:
+    return build_settings(**overrides)
 
 
 # --- fail closed -------------------------------------------------------------
 
 
-def test_missing_allowlist_aborts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    for key in ("PLANE_ALLOWED_PROJECTS", "PLANE_TOKENS"):
-        monkeypatch.delenv(key, raising=False)
-    monkeypatch.chdir(tmp_path)
-    with pytest.raises(ConfigError, match="plane_allowed_projects"):
-        load_settings()
+def test_blank_plane_key_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="plane_key must not be blank"):
+        make_upstream(plane_key="  ")
 
 
-def test_missing_tokens_aborts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("PLANE_ALLOWED_PROJECTS", json.dumps([PROJECT]))
-    monkeypatch.chdir(tmp_path)
-    with pytest.raises(ConfigError, match="plane_tokens"):
-        load_settings()
+def test_upstream_with_no_states_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="at least 1 item"):
+        make_upstream(states=[])
 
 
-def test_empty_allowlist_is_not_everything() -> None:
-    with pytest.raises(ValidationError, match="plane_allowed_projects"):
-        make_settings(plane_allowed_projects=[])
+def test_wildcard_state_mixed_with_names_is_rejected() -> None:
+    with pytest.raises(ValidationError, match=r"mixes '\*'"):
+        make_upstream(states=["*", "Todo"])
 
 
-def test_withdrawn_shared_key_is_rejected() -> None:
-    with pytest.raises(ValidationError, match="PLANE_API_KEY is not supported"):
-        make_settings(plane_api_key="a-shared-key")
+def test_a_lone_wildcard_state_is_allowed() -> None:
+    up = make_upstream(states=["*"])
+    assert up.allows_state("Done")
+    assert up.allows_state("anything at all")
 
 
 def test_short_bearer_token_is_rejected() -> None:
     with pytest.raises(ValidationError, match="shorter than 32 characters"):
-        make_settings(plane_tokens=tokens(tokens={"shorty": {"name": "x", "grant": "observer", "projects": [PROJECT]}}))
+        make_settings(tokens={"shorty": {"name": "x", "grant": "observer", "projects": [PROJECT]}})
 
 
-def test_token_with_disjoint_projects_is_rejected() -> None:
-    with pytest.raises(ValidationError, match="intersection is empty"):
-        make_settings(
-            plane_tokens=tokens(tokens={OWUI_TOKEN: {"name": "x", "grant": "observer", "projects": [OTHER_PROJECT]}})
-        )
+def test_token_with_no_projects_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="at least 1 item"):
+        make_token(projects=[])
 
 
-def test_flat_consumer_table_is_a_hard_break() -> None:
-    """The withdrawn `{token: {profile, plane_key}}` shape must not be translated."""
-    flat = {OWUI_TOKEN: {"name": "x", "profile": "read-write", "plane_key": "k", "projects": [PROJECT]}}
-    with pytest.raises(ValidationError, match="no longer supported"):
-        make_settings(plane_tokens=flat)
+def test_wildcard_project_mixed_with_uuids_is_rejected() -> None:
+    with pytest.raises(ValidationError, match=r"mixes '\*'"):
+        make_token(projects=["*", PROJECT])
 
 
 def test_unknown_permission_is_rejected() -> None:
     with pytest.raises(ValidationError, match="Input should be 'project:list'"):
-        make_settings(
-            plane_tokens=tokens(
-                tokens={OWUI_TOKEN: {"name": "x", "permissions": ["work_item:fly"], "projects": [PROJECT]}}
-            )
-        )
+        make_token(permissions=["work_item:fly"])
 
 
 def test_unknown_grant_is_rejected() -> None:
     with pytest.raises(ValidationError, match="grant"):
-        make_settings(plane_tokens=tokens(tokens={OWUI_TOKEN: {"name": "x", "grant": "admin", "projects": [PROJECT]}}))
+        make_token(grant="admin")
 
 
 def test_empty_permission_list_is_rejected() -> None:
     with pytest.raises(ValidationError, match="empty permission list"):
-        make_settings(plane_tokens=tokens(tokens={OWUI_TOKEN: {"name": "x", "permissions": [], "projects": [PROJECT]}}))
+        make_token(permissions=[])
 
 
 def test_grant_and_permissions_together_are_rejected() -> None:
     """No role + custom-permissions combination logic exists."""
     with pytest.raises(ValidationError, match="exactly one of 'grant' or 'permissions'"):
-        make_settings(
-            plane_tokens=tokens(
-                tokens={
-                    OWUI_TOKEN: {
-                        "name": "x",
-                        "grant": "observer",
-                        "permissions": ["work_item:list"],
-                        "projects": [PROJECT],
-                    }
-                }
-            )
-        )
+        make_token(grant="observer", permissions=["work_item:list"])
 
 
 def test_token_with_neither_grant_nor_permissions_is_rejected() -> None:
     with pytest.raises(ValidationError, match="exactly one of 'grant' or 'permissions'"):
-        make_settings(plane_tokens=tokens(tokens={OWUI_TOKEN: {"name": "x", "projects": [PROJECT]}}))
-
-
-def test_token_without_upstream_needs_a_default_upstream() -> None:
-    with pytest.raises(ValidationError, match="named 'default'"):
-        make_settings(
-            plane_tokens=tokens(
-                upstreams={"owui": {"plane_key": "k"}},
-                tokens={OWUI_TOKEN: {"name": "x", "grant": "observer", "projects": [PROJECT]}},
-            )
-        )
-
-
-def test_undefined_upstream_reference_is_rejected() -> None:
-    with pytest.raises(ValidationError, match="undefined upstreams: nope"):
-        make_settings(
-            plane_tokens=tokens(
-                tokens={OWUI_TOKEN: {"name": "x", "grant": "observer", "upstream": "nope", "projects": [PROJECT]}}
-            )
-        )
-
-
-def test_blank_plane_key_is_rejected() -> None:
-    with pytest.raises(ValidationError, match="plane_key must not be blank"):
-        make_settings(plane_tokens=tokens(upstreams={"default": {"plane_key": "  "}}))
+        make_token(grant=None)
 
 
 def test_no_upstreams_is_rejected() -> None:
-    with pytest.raises(ValidationError, match="upstreams"):
-        make_settings(
-            plane_tokens=tokens(
-                upstreams={},
-                tokens={OWUI_TOKEN: {"name": "x", "grant": "observer", "upstream": "default", "projects": [PROJECT]}},
-            )
-        )
+    with pytest.raises(ValidationError, match="at least 1 item"):
+        make_settings(upstreams={})
 
 
 def test_no_tokens_is_rejected() -> None:
-    with pytest.raises(ValidationError, match="tokens"):
-        make_settings(plane_tokens=tokens(tokens={}))
+    with pytest.raises(ValidationError, match="at least 1 item"):
+        make_settings(tokens={})
 
 
 # --- permission dependencies -------------------------------------------------
@@ -268,14 +195,6 @@ def test_unknown_bearer_is_none() -> None:
 # --- project allowlist -------------------------------------------------------
 
 
-def test_project_allowlist_is_the_intersection() -> None:
-    s = make_settings()
-    agent = s.token_for(AGENT_TOKEN)
-    assert agent is not None
-    # The agent names TWO projects but the global allowlist permits one.
-    assert s.allowed_projects_for(agent) == {PROJECT}
-
-
 def test_project_outside_allowlist_is_refused() -> None:
     s = make_settings()
     owui = s.token_for(OWUI_TOKEN)
@@ -283,6 +202,14 @@ def test_project_outside_allowlist_is_refused() -> None:
     s.check_project(owui, PROJECT)
     with pytest.raises(ProjectNotAllowed):
         s.check_project(owui, OTHER_PROJECT)
+
+
+def test_wildcard_project_allows_any_and_defers_to_plane() -> None:
+    s = make_settings(tokens={WILDCARD_TOKEN: {"name": "anywhere", "grant": "observer", "projects": ["*"]}})
+    token = s.token_for(WILDCARD_TOKEN)
+    assert token is not None
+    s.check_project(token, PROJECT)
+    s.check_project(token, OTHER_PROJECT)  # deferred: Plane's key is the boundary
 
 
 # --- permissions -------------------------------------------------------------
@@ -303,39 +230,34 @@ def test_held_permission_passes() -> None:
     s.check_can(owui, "work_item:create")
 
 
-# --- state gate --------------------------------------------------------------
+# --- state allowlist ---------------------------------------------------------
 
 
-def test_forbidden_state_group_is_refused_by_default() -> None:
+def test_state_outside_the_upstream_list_is_refused_with_the_list() -> None:
     s = make_settings()
     owui = s.token_for(OWUI_TOKEN)
     assert owui is not None
-    upstream = s.upstream_for(owui)
-    with pytest.raises(StateGroupForbidden, match="completed"):
-        s.check_state_group(upstream, "completed")
-    s.check_state_group(upstream, "unstarted")
-    s.check_state_group(upstream, "started")
+    state_gate = s.upstream_for(owui)
+    s.check_state(state_gate, "Todo")
+    s.check_state(state_gate, "In Progress")
+    with pytest.raises(StateNotInAllowlist, match="allowed: Backlog, Todo, In Progress"):
+        s.check_state(state_gate, "Done")
 
 
-def test_a_forbidden_group_list_is_per_upstream() -> None:
+def test_the_state_list_is_per_upstream() -> None:
     s = make_settings(
-        plane_tokens=tokens(
-            upstreams={
-                "default": {"plane_key": "k"},
-                "review": {"plane_key": "k2", "forbidden_state_groups": []},
-            },
-            tokens={
-                OWUI_TOKEN: {"name": "agent", "grant": "developer", "projects": [PROJECT]},
-                AGENT_TOKEN: {"name": "reviewer", "grant": "reviewer", "upstream": "review", "projects": [PROJECT]},
-            },
-        )
+        upstreams={"default": upstream(["Backlog", "Todo"]), "review": upstream(["*"])},
+        tokens={
+            OWUI_TOKEN: {"name": "dev", "grant": "developer", "projects": [PROJECT]},
+            AGENT_TOKEN: {"name": "reviewer", "grant": "reviewer", "upstream": "review", "projects": [PROJECT]},
+        },
     )
-    agent = s.token_for(OWUI_TOKEN)
+    dev = s.token_for(OWUI_TOKEN)
     reviewer = s.token_for(AGENT_TOKEN)
-    assert agent is not None and reviewer is not None
-    with pytest.raises(StateGroupForbidden):
-        s.check_state_group(s.upstream_for(agent), "completed")
-    s.check_state_group(s.upstream_for(reviewer), "completed")
+    assert dev is not None and reviewer is not None
+    with pytest.raises(StateNotInAllowlist):
+        s.check_state(s.upstream_for(dev), "Done")
+    s.check_state(s.upstream_for(reviewer), "Done")
 
 
 # --- bearer verification -----------------------------------------------------
@@ -446,11 +368,11 @@ async def test_session_hijack_by_another_token_is_refused() -> None:
     assert hijack.calls == 0
 
 
-async def test_deleting_a_session_releases_its_owner() -> None:
+async def test_deleting_a_session_releases_it() -> None:
+    app = RecordingApp()
     settings = make_settings()
-    _, sessions = await call_middleware(
-        RecordingApp(), settings, {"authorization": f"Bearer {OWUI_TOKEN}"}, session_id="session-2"
-    )
-    assert sessions.owner("session-2") is not None
-    await delete_session(settings, {"authorization": f"Bearer {OWUI_TOKEN}"}, "session-2", sessions)
+    headers = {"authorization": f"Bearer {OWUI_TOKEN}"}
+    _, sessions = await call_middleware(app, settings, headers, session_id="session-2")
+    response = await delete_session(settings, headers, "session-2", sessions)
+    assert response.status_code == 200
     assert sessions.owner("session-2") is None

@@ -156,7 +156,7 @@ async def test_create_with_a_completed_state_is_refused_before_plane(server: Gua
         {"project_id": PROJECT, "name": "x", "state_id": STATE_DONE},
     )
     assert result.is_error
-    assert "completed" in (result.content[0].text or "")
+    assert "not in the allowlist for this upstream" in (result.content[0].text or "")
     assert wrote(upstream) == []
 
 
@@ -168,7 +168,7 @@ async def test_update_to_a_completed_state_is_refused(server: GuardedServer, ups
         {"project_id": PROJECT, "issue_id": ISSUE, "state_id": STATE_DONE},
     )
     assert result.is_error
-    assert "completed" in (result.content[0].text or "")
+    assert "not in the allowlist for this upstream" in (result.content[0].text or "")
     assert wrote(upstream) == []
 
 
@@ -180,6 +180,23 @@ async def test_unknown_state_is_refused(server: GuardedServer, upstream: Upstrea
         {"project_id": PROJECT, "issue_id": ISSUE, "state_id": "99999999-9999-9999-9999-999999999999"},
     )
     assert result.is_error
+    assert "no state" in (result.content[0].text or "")
+    assert wrote(upstream) == []
+
+
+async def test_a_refused_state_names_the_allowlist_not_plane(server: GuardedServer, upstream: Upstream) -> None:
+    """The 'state exists but is not allowed' error is distinct from 'no such state'."""
+    result = await call(
+        server,
+        "maintainer",
+        "update_work_item",
+        {"project_id": PROJECT, "issue_id": ISSUE, "state_id": STATE_DONE},
+    )
+    text = result.content[0].text or ""
+    assert result.is_error
+    assert "state 'Done'" in text
+    assert "allowed: Backlog, Todo, In Progress" in text
+    assert "no state" not in text
     assert wrote(upstream) == []
 
 

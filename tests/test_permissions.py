@@ -12,7 +12,7 @@ from typing import Any
 
 import httpx2
 import pytest
-from conftest import ISSUE, MEMBER, PROJECT, STATE_DONE, STATE_TODO, settings
+from conftest import ISSUE, MEMBER, PROJECT, STATE_DONE, STATE_TODO, settings, upstream
 from mcp import Client
 
 from app import auth
@@ -78,8 +78,8 @@ def plane(monkeypatch: pytest.MonkeyPatch) -> Recorder:
 
 @pytest.fixture
 async def server() -> AsyncIterator[GuardedServer]:
-    # The default upstream forbids `completed`; the `review` upstream does not,
-    # which is how an operator opens completion to a specific token.
+    # The default upstream only allows the open states; the `review` upstream
+    # allows any, which is how an operator opens completion to a specific token.
     s = GuardedServer("plane-mcp", settings=reviewable_settings())
     register_tools(s, reviewable_settings())
     yield s
@@ -87,15 +87,10 @@ async def server() -> AsyncIterator[GuardedServer]:
 
 def reviewable_settings() -> Settings:
     return settings(
-        plane_tokens={
-            "upstreams": {
-                "default": {"plane_key": "k-rw"},
-                "review": {"plane_key": "k-review", "forbidden_state_groups": []},
-            },
-            "tokens": {
-                "tok_maintainer_" + "a" * 32: {"name": "m", "grant": "maintainer", "projects": [PROJECT]},
-            },
-        }
+        upstreams={"default": upstream(["Backlog", "Todo", "In Progress"]), "review": upstream(["*"])},
+        tokens={
+            "tok_maintainer_" + "a" * 32: {"name": "m", "grant": "maintainer", "projects": [PROJECT]},
+        },
     )
 
 
@@ -228,8 +223,8 @@ async def test_moving_to_done_needs_the_permission_and_the_upstream(server: Guar
         server, reviewer, "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "state_id": STATE_DONE}
     )
     assert upstream_gate.is_error
-    assert "forbidden on this upstream" in (upstream_gate.content[0].text or "")
-    # Reading the state to learn its group is expected; writing is not.
+    assert "not in the allowlist for this upstream" in (upstream_gate.content[0].text or "")
+    # Reading the state to learn its name is expected; writing is not.
     assert [request.method for request in plane.requests] == ["GET", "GET"]
 
     # 2. The same state is not refused for a reviewer when the upstream permits it.

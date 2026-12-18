@@ -152,18 +152,15 @@ async def test_importing_the_app_writes_nothing_outside_tmp(monkeypatch: pytest.
         if key.startswith("PLANE_"):
             monkeypatch.delenv(key, raising=False)
 
-    from app.config import Settings
+    from pydantic import SecretStr
+
+    from app.config import Settings, Token, Upstream
     from app.main import create_app
 
     project = "11111111-1111-4111-8111-111111111111"
-    kwargs: dict[str, Any] = {
-        "_env_file": None,
-        "plane_allowed_projects": [project],
-        "plane_tokens": {
-            "upstreams": {"default": {"plane_key": "k"}},
-            "tokens": {"tok_" + "a" * 40: {"name": "owui", "grant": "maintainer", "projects": [project]}},
-        },
-    }
-    settings = Settings(**kwargs)
+    settings = Settings(
+        upstreams={"default": Upstream(plane_key=SecretStr("k"), states=["*"])},
+        tokens={"tok_" + "a" * 40: Token(name="owui", grant="maintainer", projects=[project])},
+    )
     create_app(settings)
     assert writes == [], f"startup wrote outside /tmp: {writes}"

@@ -5,13 +5,17 @@ can do X" reads as such:
 
 * `OWUI_TOKEN` — the `maintainer` grant (everything, including delete);
 * `AGENT_TOKEN` — an explicit list with reads and comments only.
+
+Both act as one upstream named `default`, whose state allowlist is the stock
+Plane states except completion, plus the custom workflow states the tests move
+into. Config files and secret references are exercised in `test_config.py`.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from app.config import Settings
+from app.config import Settings, Token, Upstream
 
 PROJECT = "11111111-1111-4111-8111-111111111111"
 OTHER_PROJECT = "aaaaaaaa-0000-0000-0000-000000000000"
@@ -27,24 +31,45 @@ AGENT_TOKEN = "tok_agent_" + "b" * 40
 
 AGENT_PERMISSIONS = ["project:list", "state:list", "work_item:list", "work_item:get", "comment:list", "comment:create"]
 
+# The states the standard upstream may move work into. "Done" is absent on
+# purpose: a completed state also needs `state:set-completed` on the token.
+DEFAULT_STATES = ["Backlog", "Todo", "In Progress"]
+OPEN_STATES = ["*"]
 
-def token_table(**overrides: Any) -> dict[str, Any]:
-    table: dict[str, Any] = {
-        "upstreams": {"default": {"plane_key": "k-rw"}},
-        "tokens": {
-            OWUI_TOKEN: {"name": "open-webui", "grant": "maintainer", "projects": [PROJECT]},
-            AGENT_TOKEN: {"name": "readonly-agent", "permissions": AGENT_PERMISSIONS, "projects": [PROJECT]},
-        },
-    }
-    table.update(overrides)
-    return table
+
+def upstream(states: list[str] | None = None, *, key: str = "k-rw") -> Upstream:
+    return Upstream.model_validate({"plane_key": key, "states": states or DEFAULT_STATES})
+
+
+def token_entry(name: str, *, grant: str | None = "observer", **fields: Any) -> dict[str, Any]:
+    """One `tokens` entry as a Settings token needs it: name, grant, projects."""
+    entry: dict[str, Any] = {"name": name, "projects": [PROJECT], **fields}
+    if grant is not None:
+        entry.setdefault("grant", grant)
+    return entry
+
+
+def build_settings(
+    *,
+    tokens: dict[str, dict[str, Any]] | None = None,
+    upstreams: dict[str, Upstream] | None = None,
+    **fields: Any,
+) -> Settings:
+    """A `Settings` built directly from resolved values (no file, no secrets)."""
+    token_map = (
+        tokens
+        if tokens is not None
+        else {
+            OWUI_TOKEN: token_entry("open-webui", grant="maintainer"),
+            AGENT_TOKEN: token_entry("readonly-agent", grant=None, permissions=AGENT_PERMISSIONS),
+        }
+    )
+    return Settings(
+        upstreams=upstreams if upstreams is not None else {"default": upstream()},
+        tokens={bearer: Token.model_validate(entry) for bearer, entry in token_map.items()},
+        **fields,
+    )
 
 
 def settings(**overrides: Any) -> Settings:
-    kwargs: dict[str, Any] = {
-        "_env_file": None,
-        "plane_allowed_projects": [PROJECT],
-        "plane_tokens": token_table(),
-    }
-    kwargs.update(overrides)
-    return Settings(**kwargs)
+    return build_settings(**overrides)

@@ -23,11 +23,8 @@ from app.plane.errors import PlaneAuthError, PlaneNotFound, PlaneRateLimited, Pl
 
 def settings(**overrides: Any) -> Settings:
     """Client settings sharing the common token table, with a known key."""
-    table = {
-        "upstreams": {"default": {"plane_key": "plane-key-owui"}},
-        "tokens": {"tok_owui_" + "a" * 40: {"name": "open-webui", "grant": "maintainer", "projects": [PROJECT]}},
-    }
-    return base_settings(plane_tokens=table, **{"request_retries": 2, **overrides})
+    table = {"tok_owui_" + "a" * 40: {"name": "open-webui", "grant": "maintainer", "projects": [PROJECT]}}
+    return base_settings(tokens=table, **{"request_retries": 2, **overrides})
 
 
 class Recorder(httpx2.AsyncBaseTransport):

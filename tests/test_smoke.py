@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 import pytest
@@ -11,19 +10,20 @@ import app
 
 
 def test_version_is_declared() -> None:
-    assert app.__version__ == "0.2.0"
+    assert app.__version__ == "0.3.0"
 
 
-def test_configuration_aborts_on_a_missing_allowlist(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A misconfigured server must not start, rather than start unscoped."""
+def test_startup_is_refused_with_no_config_and_no_secret(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A misconfigured server must not start, rather than start unscoped.
+
+    With neither `config.json` nor a constraining secret present, the default
+    config names a token reference the resolver cannot find, so startup aborts
+    instead of running with no token or an open project list.
+    """
     from app.config import ConfigError, load_settings
+    from app.secrets import SecretResolver
 
-    for key in list(os.environ):
-        if key.startswith("PLANE_"):
-            monkeypatch.delenv(key, raising=False)
     monkeypatch.chdir(tmp_path)
-    try:
-        load_settings()
-    except ConfigError:
-        return
-    raise AssertionError("startup should have been refused")
+    empty = SecretResolver({}, secret_dirs=(tmp_path / "none",))
+    with pytest.raises(ConfigError):
+        load_settings(environ={}, resolver=empty)
