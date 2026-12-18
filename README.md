@@ -310,13 +310,8 @@ configuration.
 
 ## Development
 
-```bash
-uv sync --locked --extra dev
-uv run --locked --extra dev ruff format --check .
-uv run --locked --extra dev ruff check .
-uv run --locked --extra dev mypy app
-uv run --locked --extra dev pytest          # offline; no network or credentials needed
-```
+See [local and Docker development checks](docs/checks.md) for independently
+runnable lock, Ruff, mypy, pytest, ShellCheck, wheel and Compose stages.
 
 The default suite runs offline against a mocked upstream. It covers the
 pagination hazards (a `next_page_results` that never ends, grouped results,
@@ -326,7 +321,6 @@ and the exact upstream mutations allowed for each tool.
 
 To run the working tree against real Plane CE, see the optional
 [disposable Plane lab and OpenCode setup](plane-lab/README.md).
-To check a committed revision on Docker, run the [isolated Compose smoke check](docs/deployment.md#host-verification).
 
 ---
 
