@@ -169,6 +169,12 @@ class PlaneClient:
     async def list_projects(self) -> list[dict[str, Any]]:
         return await self.list_all(PROJECTS)
 
+    async def check_connection(self) -> None:
+        """Read one page, even on a large workspace. Never return project data."""
+        data = await self._request("GET", PROJECTS, params={"per_page": 1})
+        if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+            raise PlaneUpstreamError(200, "unexpected projects response")
+
     async def list_modules(self, project_id: str) -> list[dict[str, Any]]:
         return await self.list_all(MODULES.format(project_id=project_id))
 

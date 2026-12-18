@@ -167,7 +167,7 @@ client and use it. Lose it, and rerun `./setup.sh`.
 ```json
 {
   "plane": { "url": "https://plane.example.com", "workspace_slug": "example" },
-  "mcp_allowed_hosts": ["plane-mcp", "plane-mcp:*", "127.0.0.1:8000", "localhost:8000"],
+  "mcp_allowed_hosts": ["plane-mcp:8000", "127.0.0.1:8000", "localhost:8000"],
   "log_level": "INFO",
   "upstreams": {
     "default": { "plane_key_ref": "agent", "states": ["Backlog", "Todo", "In Progress"] },

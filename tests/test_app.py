@@ -99,6 +99,19 @@ def test_configured_host_is_accepted(client: TestClient) -> None:
     assert session_id
 
 
+@pytest.mark.parametrize("host", ["localhost:8000", "127.0.0.1:8000", "plane-mcp:8000"])
+def test_default_hosts_and_port(host: str) -> None:
+    with TestClient(create_app(settings()), base_url=f"http://{host}") as client:
+        assert initialize(client, OWUI_TOKEN)[0]
+        for wrong in ("plane-mcp:9999", "tenant.example.test", "unexpected.example.test"):
+            response = client.post(
+                "/mcp",
+                headers={"authorization": f"Bearer {OWUI_TOKEN}", "host": wrong},
+                json={"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+            )
+            assert response.status_code == 421
+
+
 # --- tool surface ---------------------------------------------------------------
 
 

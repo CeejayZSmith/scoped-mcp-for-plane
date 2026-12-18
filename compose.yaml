@@ -9,14 +9,21 @@ services:
     environment:
       # Path for the config file; everything else non-secret is inside it.
       PLANE_CONFIG_FILE: /app/config.json
-    # Policy is a read-only bind mount. Secrets are the whole `.secrets/`
-    # directory mounted at /run/secrets: a directory mount needs only search
-    # (x) on the directory, so the setup scripts fix that once and no per-file
-    # chmod is ever needed. Files stay 640, group root (the container's gid),
-    # so they are never world-readable.
+    # Missing sources must not turn into empty directories on first run.
+    # Recreate the service after replacing the policy file.
     volumes:
-      - ./config.json:/app/config.json:ro
-      - ./.secrets:/run/secrets:ro
+      - type: bind
+        source: ./config.json
+        target: /app/config.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./.secrets
+        target: /run/secrets
+        read_only: true
+        bind:
+          create_host_path: false
     # read_only is safe here: the image writes nothing at runtime, dependencies
     # live in /opt/venv, and PYTHONDONTWRITEBYTECODE=1 stops __pycache__ writes.
     # Verified by running the app under a write-denying filesystem shim

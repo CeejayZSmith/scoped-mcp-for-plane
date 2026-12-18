@@ -311,7 +311,7 @@ class Token(BaseModel):
 # --- the config file ---------------------------------------------------------
 
 DEFAULT_CONFIG_FILE = Path("config.json")
-_DEFAULT_MCP_HOSTS = ["plane-mcp", "plane-mcp:*", "127.0.0.1:8000", "localhost:8000"]
+_DEFAULT_MCP_HOSTS = ["plane-mcp:8000", "127.0.0.1:8000", "localhost:8000"]
 
 
 def _authority(value: str) -> str:

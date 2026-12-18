@@ -87,6 +87,26 @@ async def test_host_header_and_api_key_are_sent() -> None:
     assert request.headers["x-api-key"] == "plane-key-owui"
 
 
+@pytest.mark.parametrize("status", [200, 403, 503])
+async def test_connection_check_is_bounded_and_redacts_failures(
+    status: int, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from app import check
+
+    body = {"results": [], "next_page_results": True, "error": "private"}
+    recorder = Recorder(lambda *_: json_response(status, body))
+    monkeypatch.setattr(
+        check, "PlaneClient", lambda cfg, api_key: PlaneClient(cfg, api_key=api_key, transport=recorder)
+    )
+    assert await check.check(settings()) is (status == 200)
+    (request,) = recorder.requests
+    assert request.url.params["per_page"] == "1"
+    captured = capsys.readouterr()
+    assert "private" not in captured.err + captured.out
+    if status != 200:
+        assert str(status) in captured.err
+
+
 async def test_path_uses_the_single_documented_spelling() -> None:
     plane, recorder = client(lambda i, req: json_response(200, {"results": [], "next_page_results": False}))
     await plane.list_projects()
