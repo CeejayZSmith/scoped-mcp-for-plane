@@ -37,14 +37,20 @@ See [setup](docs/setup.md) for scripted installs, presets, rotation and recovery
 
 ## Why I built this
 
-I wanted chat to a **Planner AI agent** and ask it to create/assign tasks, but 
-without full access to also be able to close or delete tasks. I also wanted a 
-**Reviewer AI Agent** to only be able to read tasks but not move their status 
-into `In Progress`, from `Backlog`, etc. Plane's personal access tokens belong 
-to an account and its project roles are coarse, so that distinction is hard to 
-express upstream. This server adds per-token permissionsin front of Plane: one
-client can plan and comment, another can move work to completion, and only a 
-maintainer candelete.
+- I wanted to chat to a **Planner AI Agent** and ask it to create/assign tasks, but 
+without full access to also be able to close or delete tasks. 
+
+- I wanted to tell a **Coder AI Agent** to work on assigned tasks and set them to
+  `Ready for Test` when complete, without being able to move them to `Done`.
+
+- I wanted to tell a **Reviewer AI Agent** to run tests on a pull request or
+  completed task, so its only access should be read descriptions and write comment
+  but not move their status.
+   
+Plane's personal access tokens belong to an account and its project roles are coarse, 
+so that distinction is hard to express upstream. This server adds per-token 
+permissions in front of Plane: one client can plan and comment, another can move work 
+to in progress, but only a planner could create/assign tasks.
 
 Client tokens keep the Plane key server-side. A token is an MCP credential
 only; it never carries the Plane key. Each upstream is a Plane key held by the
