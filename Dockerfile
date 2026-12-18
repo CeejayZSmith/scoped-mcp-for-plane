@@ -29,13 +29,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PATH="/opt/venv/bin:$PATH"
 
 # A non-root user with a fixed uid.
-RUN useradd --system --uid 10001 --home-dir /nonexistent --shell /usr/sbin/nologin mcp
+RUN groupadd --gid 10001 mcp \
+    && useradd --system --uid 10001 --gid 10001 --home-dir /nonexistent --shell /usr/sbin/nologin mcp
 
 COPY --from=builder /opt/venv /opt/venv
 COPY --chown=10001:10001 app /app/app
 
 WORKDIR /app
-USER 10001
+USER 10001:10001
 
 EXPOSE 8000
 

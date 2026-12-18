@@ -12,6 +12,20 @@ bearer); agent clients can attach with their own token.
 
 ---
 
+## Quick start
+
+From a fresh checkout with Docker Compose 2.24.4 or newer:
+
+```sh
+docker compose run --rm --build setup
+docker compose up -d --wait plane-mcp
+```
+
+Enter your Plane API origin, workspace slug, project UUID and API key.
+Accept `observer` for read-only access. Connect to `http://127.0.0.1:8000/mcp`
+with the bearer value after `client=` in `.secrets/tokens`.
+See [setup](docs/setup.md) for other grants, scripted setup and the three-role preset.
+
 ## The model: tokens, not profiles
 
 Plane gives you one kind of credential — a personal access token tied to a
@@ -149,19 +163,6 @@ every secret in it is a *name*, resolved at startup from the environment, a
 be reviewed and versioned without leaking a Plane key or a bearer token, and
 `docker compose up -d --force-recreate` reloads it even after file replacement.
 
-### Quick start
-
-```bash
-PLANE_URL=https://plane.example.com PLANE_WORKSPACE_SLUG=example ./setup.sh
-docker compose up -d
-```
-
-The script prompts for anything not given, writes `.secrets/agent` and
-`.secrets/tokens` (mode 600), writes a `config.json` that refers to them, and
-prints the one generated MCP token to your terminal. That is the only place it
-is ever shown: nothing is logged and the server never writes it. Give it to your
-client and use it. Lose it, and rerun `./setup.sh`.
-
 ### `config.json`
 
 ```json
@@ -170,11 +171,10 @@ client and use it. Lose it, and rerun `./setup.sh`.
   "mcp_allowed_hosts": ["plane-mcp:8000", "127.0.0.1:8000", "localhost:8000"],
   "log_level": "INFO",
   "upstreams": {
-    "default": { "plane_key_ref": "agent", "states": ["Backlog", "Todo", "In Progress"] },
-    "pm":      { "plane_key_ref": "pm",    "states": ["*"] }
+    "default": { "plane_key_ref": "default", "states": ["Backlog", "Todo", "In Progress"] }
   },
   "tokens": {
-    "open-webui": { "token_ref": "open-webui", "name": "open-webui", "grant": "developer", "upstream": "default", "projects": ["<project uuid>"] }
+    "client": { "token_ref": "client", "name": "client", "grant": "observer", "upstream": "default", "projects": ["<project uuid>"] }
   }
 }
 ```
@@ -198,41 +198,9 @@ client and use it. Lose it, and rerun `./setup.sh`.
 
 ### Secrets
 
-Resolution order for each secret, first that exists wins:
-
-1. the environment variable (`PLANE_KEY__<REF>`, `MCP_TOKEN__<ref>`);
-2. `<VAR>_FILE`, a path to a file holding it;
-3. `/run/secrets/<name>` (compose mounts `.secrets/` there);
-4. `./.secrets/<name>`.
-
-The upstream named `default` also accepts `PLANE_API_KEY`, which is what the
-quick-start script relies on. Setting both a variable and its `_FILE`, or a
-variable to a blank value, is an error, not a fall-through. Under compose the
-secrets arrive because compose bind-mounts `.secrets/` at `/run/secrets`. The
-setup scripts set the directory `711` (searchable, not listable) and the files
-`640` with group `0`, matching the container's gid, so no manual chmod is ever
-needed and no secret is world-readable. If the host user cannot `chgrp 0`, the
-scripts fall back to `644` files so first-run deploy still works.
-
-### Three roles
-
-For a coder/reviewer/project-manager split, run `./setup-roles.sh`. It writes
-one Plane key per identity and one token per agent, and a `config.json` like:
-
-| Upstream | States | Token | Grant |
-|---|---|---|---|
-| `coder` | Backlog, Todo, In Progress, Ready for Review, In Test | `coder-agent-a`, `coder-agent-b` | `developer` |
-| `reviewer` | the coder states + Agent Verified | `reviewer-agent-a` | `reviewer` |
-| `pm` | `*` | `open-webui-pm` | `maintainer` minus delete |
-
-The role script **assumes a custom workflow**: stock Plane has no *Ready for
-Review*, *In Test* or *Agent Verified*. Create those states in Plane, or edit
-the `states` lists to your own. A state not in a list is refused at request
-time, naming the list.
-
-The PM token uses an explicit permission list rather than `maintainer` so a chat
-client cannot permanently delete a work item; add `work_item:delete` to the list
-if you want that.
+Compose mounts `.secrets/` at `/run/secrets` read-only. Each Plane key has
+its own file named by `plane_key_ref`. Client credentials are `ref=value`
+lines in `tokens`. See [`.env.example`](.env.example) for alternative sources.
 
 State names are per project in Plane, and startup cannot know them, so keep
 workflow state names consistent across the projects a token covers. If a state
@@ -248,14 +216,7 @@ upstream all abort the process.
 
 ## Running
 
-### Docker (production shape)
-
-```bash
-./setup.sh                        # writes config.json and .secrets/
-docker compose build
-docker compose up -d
-docker compose logs -f
-```
+### Docker Compose
 
 `config.json` and `.secrets/` are bind-mounted read-only (`/app/config.json`
 and `/run/secrets`). Because the directory is mounted whole, compose declares no
@@ -284,13 +245,12 @@ let the resolver find `.secrets/` in the working directory.
 ## Tokens: create, change, revoke
 
 Tokens live in `config.json` as *references*; the values live in the secrets
-store. There is no database and no API to manage them: a edit plus a restart is
-the whole lifecycle.
+store. Apply changes with `docker compose up -d --force-recreate --wait plane-mcp`.
 
 **Create a token**
 
 ```bash
-python -c "import secrets; print(secrets.token_urlsafe(32))"
+docker compose exec plane-mcp python -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
 Add `token_ref: "<ref>"` under `tokens` with a `name`, one of
@@ -307,20 +267,18 @@ Give the value to the client (Open WebUI: MCP server settings; OpenCode: the
 **Change what a token may do**
 
 Edit its `grant`, or replace it with a `permissions` list, in `config.json` and
-restart. A token cannot hold both. If you need a capability the grants do not
+recreate the service. A token cannot hold both. If you need a capability the grants do not
 describe, list the exact permissions; the startup validator rejects any
 combination that would be meaningless (such as `state:set-completed` alone).
 
 **Revoke a token**
 
 Delete its entry from `tokens`, remove its line from `.secrets/tokens`, and
-restart. The next request with that bearer value gets `401`, and any MCP session
-it opened stops working. If a token may have leaked, revoke it *and* rotate the
-Plane key of its upstream, because the token never held that key.
+recreate the service. Verify the old bearer gets `401` and a retained token still works.
 
 **Rotate an upstream key**
 
-Replace `.secrets/<ref>` and restart. Every token using it keeps working; no
+Replace `.secrets/<ref>` and recreate the service. Every token using it keeps working; no
 token changes.
 
 **Audit who did what**

@@ -1,0 +1,93 @@
+"""Run the setup CLI against an isolated installation and use its actual tokens."""
+
+import io
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from conftest import PROJECT
+from mcp_http import initialize, tool_names
+from starlette.testclient import TestClient
+
+from app import setup
+from app.config import Settings, load_settings
+from app.main import create_app
+from app.secrets import SecretResolver
+
+PLANE = {"url": "https://plane.example.test:8443/", "workspace_slug": "demo"}
+KEY = "synthetic-key-never-log"
+
+
+def loaded(root: Path) -> Settings:
+    return load_settings(root / "config.json", resolver=SecretResolver({}, secret_dirs=(root / ".secrets",)))
+
+
+def scripted(root: Path, monkeypatch: pytest.MonkeyPatch, *options: str, **changes: Any) -> int:
+    data = {"plane": PLANE, "project": PROJECT, "keys": {"default": KEY}, **changes}
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(json.dumps(data).encode())))
+    return setup.main(root, ["--json", *options])
+
+
+@pytest.mark.parametrize("grant", ["", "developer"])
+def test_wizard_grant_and_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], grant: str
+) -> None:
+    answers = iter((PLANE["url"], PLANE["workspace_slug"], "", PROJECT, grant, "Todo, Testing"))
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+    monkeypatch.setattr("getpass.getpass", lambda _: KEY)
+    assert setup.main(tmp_path, []) == 0
+    settings = loaded(tmp_path)
+    (bearer,) = settings.tokens
+    token = settings.tokens[bearer]
+    assert token.projects == [PROJECT]
+    assert token.grant == (grant or "observer")
+    assert settings.upstream_for(token).states == ["Todo", "Testing"]
+    with TestClient(create_app(settings), base_url="http://localhost:8000") as client:
+        _, headers = initialize(client, bearer)
+        tools = tool_names(client, headers)
+        assert "list_projects" in tools
+        if grant:
+            assert "create_work_item" in tools
+        else:
+            assert all(name.startswith(("list_", "get_")) for name in tools)
+    output = capsys.readouterr()
+    for secret in (KEY, bearer):
+        assert secret not in output.out + output.err + (tmp_path / "config.json").read_text()
+
+
+def test_scripted_roles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    keys = {"coder": "one", "reviewer": "two", "pm": "three"}
+    assert scripted(tmp_path, monkeypatch, "--roles", keys=keys, states={"coder": ["Testing"]}) == 0
+    settings = loaded(tmp_path)
+    assert len(settings.tokens) == 4
+    for token in settings.tokens.values():
+        upstream = settings.upstream_for(token)
+        assert upstream.plane_key.get_secret_value() == keys[token.upstream]
+        assert token.projects == [PROJECT]
+        assert not token.can("work_item:delete")
+        if token.upstream == "coder":
+            assert upstream.states == ["Testing"]
+        else:
+            assert not upstream.allows_state("Done")
+
+
+def test_project_wildcard_requires_explicit_opt_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert scripted(tmp_path, monkeypatch, project="*") == 1
+    assert scripted(tmp_path, monkeypatch, "--all-projects") == 1
+    assert not list(tmp_path.iterdir())
+    assert scripted(tmp_path, monkeypatch, "--all-projects", project="*") == 0
+    assert all(token.allows_any_project for token in loaded(tmp_path).tokens.values())
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [{"grant": "unknown"}, {"project": "not-a-uuid"}, {"keys": {"default": " "}}, {"states": {"default": []}}],
+)
+def test_invalid_input_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], bad: dict[str, Any]
+) -> None:
+    assert scripted(tmp_path, monkeypatch, **bad) == 1
+    assert not list(tmp_path.iterdir())
+    output = capsys.readouterr()
+    assert KEY not in output.out + output.err

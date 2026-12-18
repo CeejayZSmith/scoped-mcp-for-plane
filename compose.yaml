@@ -1,6 +1,25 @@
 name: plane-mcp
 
 services:
+  setup:
+    profiles: [setup]
+    build: .
+    image: plane-mcp:0.3.0
+    entrypoint: ["python", "-m", "app.setup"]
+    user: "0:10001"
+    network_mode: none
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    cap_add: [SETUID]
+    volumes:
+      - type: bind
+        source: .
+        target: /install
+        bind:
+          create_host_path: false
+
   plane-mcp:
     build:
       context: .

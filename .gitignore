@@ -14,6 +14,7 @@ htmlcov/
 # Local policy and secrets — never commit
 config.json
 .secrets/
+.plane-setup-*/
 .bearer-token
 .env.bak-*
 *.env
