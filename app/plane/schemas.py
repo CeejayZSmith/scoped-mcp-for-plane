@@ -13,9 +13,23 @@ expanded, and as ids otherwise, so both are tolerated.
 from __future__ import annotations
 
 from typing import Annotated, Any, Literal
+from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
+
+def _resource_id(value: str) -> str:
+    try:
+        canonical = str(UUID(value))
+    except ValueError:
+        raise ValueError("expected a UUID in 8-4-4-4-12 format") from None
+    if value.lower() != canonical:
+        raise ValueError("expected a UUID in 8-4-4-4-12 format")
+    return canonical
+
+
+# Inputs have a stricter contract than IDs returned by different Plane versions.
+ResourceId = Annotated[str, AfterValidator(_resource_id), Field(json_schema_extra={"format": "uuid"})]
 Uuid = Annotated[str, Field(min_length=1)]
 Html = Annotated[str, Field(max_length=200_000)]
 

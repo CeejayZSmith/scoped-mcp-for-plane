@@ -8,13 +8,13 @@ import os
 import sys
 import warnings
 from pathlib import Path
-from typing import Any
-from uuid import UUID
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
-from app.config import GRANTS, ConfigError, ConfigFile, GrantName, PlaneConfig
+from app.config import GRANTS, ConfigError, ConfigFile, GrantName, PlaneConfig, parse_json
 from app.installation import SetupError, apply_policy, exclusive, publish, recover, require_empty, rotate
+from app.plane.schemas import ResourceId
 from app.secrets import SecretError
 
 DEFAULT_STATES = ["Backlog", "Todo", "In Progress"]
@@ -25,7 +25,7 @@ class SetupInput(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     plane: PlaneConfig
-    project: str
+    project: ResourceId | Literal["*"]
     grant: GrantName = "observer"
     keys: dict[str, SecretStr] = Field(repr=False, exclude=True)
     states: dict[str, list[str]] = Field(default_factory=dict)
@@ -81,19 +81,11 @@ def policy(data: SetupInput, *, roles: bool, all_projects: bool) -> ConfigFile:
         raise SetupError("the roles preset defines its own grants")
     if all_projects != (data.project == "*"):
         raise SetupError("wildcard access requires both --all-projects and project '*'")
-    if not all_projects:
-        try:
-            project = str(UUID(data.project))
-        except ValueError:
-            raise SetupError("project must be a UUID") from None
-    else:
-        project = "*"
-
     upstreams = {name: {"plane_key_ref": name, "states": data.states.get(name, DEFAULT_STATES)} for name in names}
     tokens: dict[str, dict[str, Any]] = {}
 
     def add(ref: str, upstream: str, **access: Any) -> None:
-        tokens[ref] = {"name": ref, "token_ref": ref, "upstream": upstream, "projects": [project], **access}
+        tokens[ref] = {"name": ref, "token_ref": ref, "upstream": upstream, "projects": [data.project], **access}
 
     if roles:
         add("coder-agent-a", "coder", grant="developer")
@@ -122,7 +114,7 @@ def _run(root: Path, args: argparse.Namespace) -> None:
     else:
         require_empty(root)
         data = (
-            SetupInput.model_validate_json(sys.stdin.buffer.read())
+            SetupInput.model_validate(parse_json(sys.stdin.buffer.read().decode("utf-8")))
             if args.json
             else wizard(args.roles, args.all_projects)
         )

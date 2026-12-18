@@ -1,35 +1,11 @@
-"""Secret resolution for config references.
-
-Config files name secrets, they never contain them. A `plane_key_ref` or
-`token_ref` in `config.json` is resolved here, in one fixed order:
-
-1. the environment variable itself (e.g. `PLANE_API_KEY`);
-2. `<VAR>_FILE` (e.g. `PLANE_API_KEY_FILE`), a path to a file holding it;
-3. `/run/secrets/<name>` (Docker `secrets:`);
-4. `./.secrets/<name>` (bind-mounted or operator-managed directory).
-
-The first source that exists wins. A source that exists but is blank is an
-error, not a fall through: a missing secret and an empty one are different
-mistakes, and silently taking the next source would hide the second.
-
-Everything read here is held as `SecretStr`, so a repr or a log line cannot
-print it. Nothing in this module writes.
-
-Two namespaces exist:
-
-* Plane API keys: `PLANE_KEY__<ref>` / `PLANE_KEY__<ref>_FILE` /
-  `/run/secrets/<ref>` / `./.secrets/<ref>`. The key reference `default` also
-  accepts the shorthand `PLANE_API_KEY`.
-* MCP bearer tokens: `MCP_TOKEN__<ref>` / `MCP_TOKEN__<ref>_FILE` /
-  `/run/secrets/tokens` (a `ref=value` file) or `./.secrets/tokens`.
-"""
+"""Resolve named Plane keys and client bearers. See .env.example for source rules."""
 
 from __future__ import annotations
 
 import os
 import re
 import stat
-from collections.abc import Callable, Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 from pydantic import SecretStr
@@ -37,6 +13,7 @@ from pydantic import SecretStr
 __all__ = [
     "SecretError",
     "SecretResolver",
+    "plane_variable",
     "secret_name",
 ]
 
@@ -53,11 +30,23 @@ TOKENS_FILE = "tokens"
 def secret_name(ref: str) -> str:
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", ref):
         raise SecretError("use a simple secret reference (letters, digits, underscore, dot or hyphen)")
+    if ref.endswith("_FILE"):
+        raise SecretError("the _FILE suffix is reserved for secret file variables")
     return ref
 
 
+def plane_variable(ref: str) -> str:
+    """Map a key reference to exactly one unambiguous environment name."""
+    normalized = re.sub(r"[.-]", "_", secret_name(ref)).upper()
+    if normalized == "TOKENS":
+        raise SecretError("the tokens file is reserved for MCP credentials")
+    if normalized.endswith("_FILE"):
+        raise SecretError("Plane key reference normalizes to a reserved _FILE suffix")
+    return f"PLANE_KEY__{normalized}"
+
+
 class SecretResolver:
-    """Resolves `*_ref` names to secret values from one fixed precedence."""
+    """Resolve one startup snapshot with an explicit environment and search path."""
 
     def __init__(
         self,
@@ -65,16 +54,10 @@ class SecretResolver:
         *,
         secret_dirs: tuple[Path, ...] = (DEFAULT_SECRET_DIR, LOCAL_SECRET_DIR),
     ) -> None:
-        self._environ = environ if environ is not None else os.environ
+        self._environ = dict(environ if environ is not None else os.environ)
         self._secret_dirs = secret_dirs
 
     # --- file helpers -----------------------------------------------------
-
-    def _read(self, path: Path) -> str:
-        try:
-            return path.read_text(encoding="utf-8")
-        except (OSError, UnicodeError):
-            raise SecretError(f"cannot read secret file {path}") from None
 
     def _managed(self, directory: Path, name: str) -> str | None:
         """Open only a regular file immediately inside a real secret directory."""
@@ -113,27 +96,39 @@ class SecretResolver:
             return value
         path = self._environ.get(file_var)
         if path is not None:
-            return self._read(Path(path))
+            if not path.strip():
+                raise SecretError(f"{file_var} is blank")
+            source = Path(path)
+            try:
+                content = self._managed(source.parent, source.name)
+            except (SecretError, ValueError):
+                raise SecretError(f"cannot read regular file named by {file_var}") from None
+            if content is None:
+                raise SecretError(f"missing file named by {file_var}")
+            return content
         return None
 
     # --- plane keys -------------------------------------------------------
 
     def plane_key(self, ref: str) -> SecretStr:
         """The Plane API key for an upstream, by config reference."""
-        secret_name(ref)
-        if ref.lower() == TOKENS_FILE:
-            raise SecretError("the tokens file is reserved for MCP credentials")
-        var = f"PLANE_KEY__{_env_safe(ref)}"
-        sources: list[tuple[str, Callable[[], str | None]]] = [(var, lambda: self._from_env(var))]
-        if ref == "default":
-            # The quick-start shorthand: one key, one variable.
-            sources.append(("PLANE_API_KEY", lambda: self._from_env("PLANE_API_KEY")))
-        sources.append((self._dirs_hint(ref), lambda: self._from_dirs(ref)))
-        for origin, load in sources:
-            value = load()
+        var = plane_variable(ref)
+        names = (var, "PLANE_API_KEY") if ref == "default" else (var,)
+        found = None
+        for name in names:
+            value = self._from_env(name)
             if value is not None:
-                return _secret(origin, value)
-        looked = ", ".join(origin for origin, _ in sources)
+                if found is not None:
+                    raise SecretError(f"set only one of {var} and PLANE_API_KEY (including _FILE)")
+                found = _secret(name, value)
+        managed = self._from_dirs(ref)
+        if managed is not None:
+            if found is not None:
+                raise SecretError(f"Plane key {ref!r} is set both in the environment and in a secret directory")
+            return _secret(self._dirs_hint(ref), managed)
+        if found is not None:
+            return found
+        looked = ", ".join((*names, self._dirs_hint(ref)))
         raise SecretError(f"no secret found for upstream {ref!r} (looked in: {looked})")
 
     def _dirs_hint(self, name: str) -> str:
@@ -141,38 +136,39 @@ class SecretResolver:
 
     # --- MCP bearer tokens ------------------------------------------------
 
-    def tokens(self) -> dict[str, str]:
-        """Every `ref=value` bearer token, from env or a tokens file, by exact ref.
-
-        A ref set in both the environment and the file is
-        an error so a stale file cannot shadow a rotated env value silently.
-        """
-        merged = dict(self._tokens_from_file())
+    def tokens(self, required: Iterable[str] = ()) -> dict[str, SecretStr]:
+        """Read each source once, including when many clients share a tokens file."""
+        merged = self._tokens_from_file()
         prefix = "MCP_TOKEN__"
-        for name, value in self._environ.items():
-            if not name.startswith(prefix):
-                continue
-            ref = name[len(prefix) :]
+        refs = {key[len(prefix) :].removesuffix("_FILE") for key in self._environ if key.startswith(prefix)}
+        for ref in sorted(refs):
+            name = prefix + secret_name(ref)
             if ref in merged:
                 raise SecretError(
                     f"token reference {ref!r} is set both in the environment ({name}) and in the tokens file"
                 )
+            value = self._from_env(name)
+            assert value is not None
             merged[ref] = value
-        return merged
+        result: dict[str, SecretStr] = {}
+        seen: set[str] = set()
+        for ref, raw in merged.items():
+            credential = _secret(f"token reference {ref!r}", raw)
+            if credential.get_secret_value() in seen:
+                raise SecretError(f"duplicate bearer credential at {ref!r}; use distinct tokens")
+            seen.add(credential.get_secret_value())
+            result[ref] = credential
+        for ref in required:
+            if secret_name(ref) not in result:
+                raise SecretError(
+                    f"no secret found for token reference {ref!r} (looked in: {prefix}{ref}, "
+                    f"{prefix}{ref}_FILE, {self._dirs_hint(TOKENS_FILE)})"
+                )
+        return result
 
     def token(self, ref: str) -> SecretStr:
-        """The bearer value for one `token_ref`, or a startup error.
-
-        The environment name is not derived: `ref` names the variable directly,
-        so `token_ref: "open-webui"` reads `MCP_TOKEN__open-webui`.
-        """
-        secret_name(ref)
-        tokens = self.tokens()
-        value = tokens.get(ref)
-        if value is None:
-            dirs = ", ".join(str(directory / TOKENS_FILE) for directory in self._secret_dirs)
-            raise SecretError(f"no secret found for token reference {ref!r} (looked in: MCP_TOKEN__{ref}, {dirs})")
-        return _secret(f"MCP_TOKEN__{ref}", value)
+        """Resolve a single exact reference."""
+        return self.tokens((ref,))[ref]
 
     def _tokens_from_file(self) -> dict[str, str]:
         found: dict[str, str] = {}
@@ -190,20 +186,15 @@ class SecretResolver:
                     raise SecretError(f"{path}:{line_number}: expected 'ref=value'")
                 name = secret_name(ref.strip())
                 if name in found:
-                    raise SecretError(f"{path}:{line_number}: duplicate token reference")
+                    raise SecretError(f"{path}:{line_number}: duplicate token reference {name!r}")
                 found[name] = value.strip()
         return found
-
-
-def _env_safe(ref: str) -> str:
-    """A ref as an environment variable fragment: letters, digits, underscore."""
-    return "".join(char if char.isalnum() else "_" for char in ref).upper()
 
 
 def _secret(origin: str, value: str) -> SecretStr:
     cleaned = value.strip()
     if not cleaned:
         raise SecretError(f"secret at {origin} is blank")
-    if not cleaned.isascii() or not cleaned.isprintable():
-        raise SecretError(f"secret at {origin} must be a single printable ASCII line")
+    if not cleaned.isascii() or not cleaned.isprintable() or " " in cleaned:
+        raise SecretError(f"secret at {origin} must be printable ASCII without whitespace")
     return SecretStr(cleaned)

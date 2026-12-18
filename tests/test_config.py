@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 from conftest import PROJECT
+from pydantic import ValidationError
 
 from app.config import ConfigError, Settings, load_config_file, load_settings
 from app.secrets import SecretError, SecretResolver
@@ -329,7 +330,7 @@ def test_secret_files_cannot_redirect_reads(tmp_path: Path) -> None:
 
 def test_ambiguous_bearers_are_refused_without_values(tmp_path: Path) -> None:
     data = minimal_config()
-    data["tokens"]["other"] = dict(data["tokens"]["open-webui"], token_ref="other", grant="maintainer")
+    data["tokens"]["other"] = dict(data["tokens"]["open-webui"], name="other", token_ref="other", grant="maintainer")
     env = {"PLANE_KEY__AGENT": "plane-secret", "MCP_TOKEN__open-webui": TOKEN, "MCP_TOKEN__other": TOKEN}
     with pytest.raises(ConfigError, match="duplicate bearer") as caught:
         load_settings(write_config(tmp_path, data), resolver=resolver(tmp_path, env))
@@ -337,3 +338,154 @@ def test_ambiguous_bearers_are_refused_without_values(tmp_path: Path) -> None:
     (tmp_path / "tokens").write_text(f"client={TOKEN}\nclient=another\n")
     with pytest.raises(SecretError, match="duplicate token"):
         SecretResolver({}, secret_dirs=(tmp_path,)).token("client")
+
+
+@pytest.mark.parametrize("bad_path", ["", ".", "missing", "linked", "hardlink"])
+def test_invalid_config_path_never_selects_a_fallback(tmp_path: Path, bad_path: str) -> None:
+    policy = write_config(tmp_path, minimal_config())
+    (tmp_path / "linked").symlink_to(policy)
+    (tmp_path / "hardlink").hardlink_to(policy)
+    with pytest.raises(ConfigError, match="configuration file"):
+        load_config_file(environ={"PLANE_CONFIG_FILE": str(tmp_path / bad_path) if bad_path else ""})
+
+
+def test_repeated_json_keys_are_rejected_before_grant_resolution(tmp_path: Path) -> None:
+    policy = tmp_path / "config.json"
+    text = json.dumps(minimal_config()).replace('"grant":', '"grant":"observer","grant":')
+    policy.write_text(text)
+    with pytest.raises(ConfigError, match="duplicate JSON key 'grant'"):
+        load_config_file(policy)
+
+
+@pytest.mark.parametrize("field", ["name", "token_ref"])
+def test_clients_cannot_share_names_or_references(tmp_path: Path, field: str) -> None:
+    data = minimal_config()
+    first = data["tokens"]["open-webui"]
+    second = dict(first, name="other", token_ref="other")
+    second[field] = first[field]
+    data["tokens"]["other"] = second
+    with pytest.raises(ConfigError, match="duplicate token"):
+        load_config_file(write_config(tmp_path, data))
+
+
+@pytest.mark.parametrize("scope", [None, [], ["not-an-id"], [" * "], [PROJECT, "*"]])
+def test_project_scope_is_explicit_before_resolving_secrets(tmp_path: Path, scope: list[str] | None) -> None:
+    data = minimal_config(projects=scope)
+    if scope is None:
+        del data["tokens"]["open-webui"]["projects"]
+    with pytest.raises(ConfigError, match="projects"):
+        load_settings(write_config(tmp_path, data), resolver=resolver(tmp_path, {}))
+
+
+@pytest.mark.parametrize("ref", ["agent-a", "agent.a", "AGENT_A"])
+def test_ambiguous_plane_environment_names_are_rejected(tmp_path: Path, ref: str) -> None:
+    data = minimal_config()
+    data["upstreams"]["default"]["plane_key_ref"] = "agent_a"
+    data["upstreams"]["other"] = {"plane_key_ref": ref, "states": ["Todo"]}
+    with pytest.raises(ConfigError, match="PLANE_KEY__AGENT_A"):
+        load_config_file(write_config(tmp_path, data))
+
+
+@pytest.mark.parametrize("ref", ["agent_FILE", "agent-file", "agent.file"])
+def test_plane_file_suffix_is_reserved(ref: str) -> None:
+    with pytest.raises(SecretError, match="_FILE"):
+        SecretResolver({}, secret_dirs=()).plane_key(ref)
+
+
+def test_file_sources_work_for_default_key_and_exact_token_ref(tmp_path: Path) -> None:
+    key, bearer = tmp_path / "key", tmp_path / "bearer"
+    key.write_text("secret-key\n")
+    bearer.write_text(TOKEN + "\n")
+    data = minimal_config()
+    data["upstreams"]["default"]["plane_key_ref"] = "default"
+    env = {"PLANE_API_KEY_FILE": str(key), "MCP_TOKEN__open-webui_FILE": str(bearer)}
+    config = load_settings(write_config(tmp_path, data), resolver=resolver(tmp_path, env))
+    assert config.upstream_for(config.tokens[TOKEN]).plane_key.get_secret_value() == "secret-key"
+    env["MCP_TOKEN__open-webui"] = TOKEN
+    with pytest.raises(SecretError, match="not both"):
+        resolver(tmp_path, env).token("open-webui")
+
+
+def test_conflicting_key_and_token_sources_fail_closed(tmp_path: Path) -> None:
+    env = {"PLANE_API_KEY": "one", "PLANE_KEY__DEFAULT": "another"}
+    with pytest.raises(SecretError, match="PLANE_API_KEY"):
+        resolver(tmp_path, env).plane_key("default")
+    (tmp_path / "secrets" / "default").write_text("file-value")
+    with pytest.raises(SecretError, match="both in the environment"):
+        resolver(tmp_path, {"PLANE_API_KEY": "env-value"}).plane_key("default")
+    (tmp_path / "secrets" / "tokens").write_text(f"ref={TOKEN}\n")
+    with pytest.raises(SecretError, match="both in the environment"):
+        resolver(tmp_path, {"MCP_TOKEN__ref_FILE": "ignored"}).token("ref")
+
+
+def test_client_bearer_must_not_be_the_plane_key(tmp_path: Path) -> None:
+    env = {"PLANE_KEY__AGENT": TOKEN, "MCP_TOKEN__open-webui": TOKEN}
+    with pytest.raises(ConfigError, match="must not reuse a Plane key") as caught:
+        load_settings(write_config(tmp_path, minimal_config()), resolver=resolver(tmp_path, env))
+    assert TOKEN not in str(caught.value)
+
+
+def test_file_variables_cannot_redirect_via_links_or_fall_back(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.write_text(TOKEN)
+    (tmp_path / "redirect").symlink_to(source)
+    (tmp_path / "alias").hardlink_to(source)
+    for name in ("absent", "redirect", "alias"):
+        with pytest.raises(SecretError, match="MCP_TOKEN__ref_FILE"):
+            resolver(tmp_path, {"MCP_TOKEN__ref_FILE": str(tmp_path / name)}).token("ref")
+
+
+@pytest.mark.parametrize("content", ["", "\n", "two\nlines", "two words", "non-ascii-é", "a\0b"])
+def test_malformed_bearer_file_diagnostic_names_ref_only(tmp_path: Path, content: str) -> None:
+    path = tmp_path / "private"
+    path.write_text(content)
+    with pytest.raises(SecretError, match="open-webui") as caught:
+        resolver(tmp_path, {"MCP_TOKEN__open-webui_FILE": str(path)}).token("open-webui")
+    if content.strip():
+        assert content not in str(caught.value)
+
+
+def test_shared_upstream_resolves_one_immutable_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    data = minimal_config()
+    data["tokens"]["other"] = dict(data["tokens"]["open-webui"], name="other", token_ref="other", grant="observer")
+    store = tmp_path / "secrets"
+    store.mkdir()
+    (store / "agent").write_text("synthetic")
+    other = "b" * 40
+    (store / "tokens").write_text(f"open-webui={TOKEN}\nother={other}\n")
+    reader = SecretResolver({}, secret_dirs=(store,))
+    read = reader._managed
+    opened: list[str] = []
+
+    def counted(directory: Path, name: str) -> str | None:
+        opened.append(name)
+        return read(directory, name)
+
+    monkeypatch.setattr(reader, "_managed", counted)
+    settings = load_settings(write_config(tmp_path, data), resolver=reader)
+    assert sorted(opened) == ["agent", "tokens"]
+    assert settings.upstream_for(settings.tokens[other]) is settings.upstream_for(settings.tokens[TOKEN])
+    assert not settings.tokens[other].can("work_item:create")
+    with pytest.raises(TypeError):
+        settings.tokens[other] = settings.tokens[TOKEN]
+    with pytest.raises(TypeError):
+        settings.upstreams["default"].states[0] = "*"
+    with pytest.raises(TypeError):
+        settings.tokens[other].projects[0] = "*"
+    with pytest.raises(TypeError):
+        settings.plane_mcp_allowed_hosts[0] = "*"
+
+
+@pytest.mark.parametrize(("bearer", "scope"), [(TOKEN, []), (TOKEN[:21], [PROJECT])])
+def test_resolved_validation_errors_never_include_secret_inputs(bearer: str, scope: list[str]) -> None:
+    with pytest.raises(ValidationError) as caught:
+        Settings.model_validate(
+            {
+                "plane_base_url": "https://example.test",
+                "plane_workspace_slug": "demo",
+                "upstreams": {"default": {"plane_key": "key-sentinel", "states": ["Todo"]}},
+                "tokens": {bearer: {"name": "client", "grant": "observer", "projects": scope}},
+            }
+        )
+    diagnostic = str(caught.value) + repr(caught.value) + caught.value.json()
+    assert bearer not in diagnostic and "key-sentinel" not in diagnostic

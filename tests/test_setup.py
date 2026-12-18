@@ -42,9 +42,9 @@ def test_wizard_grant_and_scope(
     settings = loaded(tmp_path)
     (bearer,) = settings.tokens
     token = settings.tokens[bearer]
-    assert token.projects == [PROJECT]
+    assert token.projects == (PROJECT,)
     assert token.grant == (grant or "observer")
-    assert settings.upstream_for(token).states == ["Todo", "Testing"]
+    assert settings.upstream_for(token).states == ("Todo", "Testing")
     with TestClient(create_app(settings), base_url="http://localhost:8000") as client:
         _, headers = initialize(client, bearer)
         tools = tool_names(client, headers)
@@ -66,10 +66,10 @@ def test_scripted_roles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     for token in settings.tokens.values():
         upstream = settings.upstream_for(token)
         assert upstream.plane_key.get_secret_value() == keys[token.upstream]
-        assert token.projects == [PROJECT]
+        assert token.projects == (PROJECT,)
         assert not token.can("work_item:delete")
         if token.upstream == "coder":
-            assert upstream.states == ["Testing"]
+            assert upstream.states == ("Testing",)
         else:
             assert not upstream.allows_state("Done")
 
@@ -114,6 +114,22 @@ def test_rerun_or_cancellation_preserves_installation(tmp_path: Path, monkeypatc
     assert setup.main(tmp_path, ["--rotate-token", "unknown"]) == 1
     assert snapshot(tmp_path) == before
     assert loaded(tmp_path).token_names() == ["client"]
+
+
+def test_duplicate_json_fields_fail_before_initial_install_or_policy_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = json.dumps({"plane": PLANE, "project": PROJECT, "keys": {"default": KEY}})
+    repeated = data.replace('"project":', '"project":"*","project":')
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(repeated.encode())))
+    assert setup.main(tmp_path, ["--json"]) == 1
+    assert not list(tmp_path.iterdir())
+    assert scripted(tmp_path, monkeypatch) == 0
+    before = snapshot(tmp_path)
+    changed = (tmp_path / "config.json").read_text().replace('"grant":', '"grant":"maintainer","grant":')
+    monkeypatch.setattr("sys.stdin", io.StringIO(changed))
+    assert setup.main(tmp_path, ["--apply-policy"]) == 1
+    assert snapshot(tmp_path) == before
 
 
 def test_interrupted_first_install_recovers_without_regenerating(
@@ -183,7 +199,7 @@ def test_targeted_rotation_and_policy_reload(tmp_path: Path, monkeypatch: pytest
         for ref, value in current.items():
             _, headers = initialize(client, value)
             assert ("create_work_item" in tool_names(client, headers)) == (ref in {"coder-agent-a", "open-webui-pm"})
-    assert fresh.upstreams["coder"].states == ["Testing"]
+    assert fresh.upstreams["coder"].states == ("Testing",)
     assert {key for key, value in snapshot(tmp_path).items() if value != before[key]} == {Path(".secrets/tokens")}
     before = snapshot(tmp_path)
     monkeypatch.setattr("getpass.getpass", lambda _: "replacement")

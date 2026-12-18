@@ -28,26 +28,28 @@ defaulting to "everything".
 from __future__ import annotations
 
 import json
-import logging
 import re
+from collections.abc import Mapping
 from ipaddress import IPv4Address, IPv6Address
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from types import MappingProxyType
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import (
     AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
+    ModelWrapValidatorHandler,
     SecretStr,
     ValidationError,
+    WrapSerializer,
     model_validator,
 )
 
 from app.plane.errors import PermissionDenied, ProjectNotAllowed, StateNotInAllowlist
-from app.secrets import SecretError, SecretResolver
-
-logger = logging.getLogger(__name__)
+from app.plane.schemas import ResourceId
+from app.secrets import SecretError, SecretResolver, plane_variable, secret_name
 
 __all__ = [
     "GRANTS",
@@ -75,6 +77,14 @@ def _not_blank(value: str) -> str:
 
 
 NonBlank = Annotated[str, AfterValidator(_not_blank)]
+
+# ``frozen`` protects attributes but not mutable collections inside a model.
+type PolicyMap[K, V] = Annotated[
+    Mapping[K, V],
+    Field(min_length=1),
+    AfterValidator(lambda data: MappingProxyType(data)),
+    WrapSerializer(lambda data, handler: handler(dict(data))),
+]
 
 # --- permissions -------------------------------------------------------------
 #
@@ -239,31 +249,55 @@ def _check_list(owner: str, values: tuple[str, ...], what: str) -> None:
         raise ValueError(f"{owner} mixes '*' with explicit {what}s: use '*' alone or list them")
 
 
-def _is_wildcard(values: list[str] | frozenset[str]) -> bool:
+def _is_wildcard(values: tuple[str, ...]) -> bool:
     return WILDCARD in values
 
 
-class Upstream(BaseModel):
+class _ResolvedModel(BaseModel):
+    """Keep secret-bearing input out of both text and structured errors."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _redact(cls, data: Any, handler: ModelWrapValidatorHandler[Self]) -> Self:
+        try:
+            return handler(data)
+        except ValidationError as exc:
+            # With a bearer-keyed map even the *location* of a nested error
+            # would contain the credential. Do not retain the original input.
+            raise ValidationError.from_exception_data(
+                cls.__name__,
+                [
+                    {
+                        "type": "value_error",
+                        "loc": ("tokens",) if err["loc"][:1] == ("tokens",) else err["loc"],
+                        "input": None,
+                        "ctx": {"error": err["msg"].removeprefix("Value error, ")},
+                    }
+                    for err in exc.errors(include_input=False, include_context=False)
+                ],
+                hide_input=True,
+            ) from None
+
+
+class Upstream(_ResolvedModel):
     """A Plane credential and the states it may move work into.
 
     The reference is resolved at load time into `plane_key`; the model itself
     never sees a reference.
     """
 
-    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
-
     plane_key: SecretStr = Field(exclude=True, repr=False)
     # The operator's gate: work may only be moved into a state named here.
     # `["*"]` allows any state. `state:set-completed` on the token is still a
     # separate capability gate (see NOTES, the two-gate rule).
-    states: list[NonBlank] = Field(min_length=1)
+    states: tuple[NonBlank, ...] = Field(min_length=1)
 
-    @model_validator(mode="after")
-    def _check(self) -> Upstream:
+    def model_post_init(self, context: Any) -> None:
         if not self.plane_key.get_secret_value().strip():
             raise ValueError("plane_key must not be blank")
-        _check_list("upstream states", tuple(self.states), "state")
-        return self
+        _check_list("upstream states", self.states, "state")
 
     @property
     def allows_any_state(self) -> bool:
@@ -276,20 +310,20 @@ class Upstream(BaseModel):
 class Token(BaseModel):
     """One bearer token: who it is, what it may do, and where it may do it."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
 
     name: NonBlank
     grant: GrantName | None = None
     permissions: frozenset[Permission] | None = None
     upstream: NonBlank | None = None
-    projects: list[NonBlank] = Field(min_length=1)
+    projects: tuple[ResourceId | Literal["*"], ...] = Field(min_length=1)
 
     @model_validator(mode="after")
     def _check(self) -> Token:
         if (self.grant is None) == (self.permissions is None):
             raise ValueError("a token needs exactly one of 'grant' or 'permissions'")
         _check_permissions(self.name, self.effective_permissions)
-        _check_list(f"token {self.name!r} projects", tuple(self.projects), "project")
+        _check_list(f"token {self.name!r} projects", self.projects, "project")
         return self
 
     @property
@@ -311,7 +345,7 @@ class Token(BaseModel):
 # --- the config file ---------------------------------------------------------
 
 DEFAULT_CONFIG_FILE = Path("config.json")
-_DEFAULT_MCP_HOSTS = ["plane-mcp:8000", "127.0.0.1:8000", "localhost:8000"]
+_DEFAULT_MCP_HOSTS = ("plane-mcp:8000", "127.0.0.1:8000", "localhost:8000")
 
 
 def _authority(value: str) -> str:
@@ -350,27 +384,20 @@ class PlaneUpstreamRef(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    plane_key_ref: NonBlank
-    states: list[NonBlank] = Field(min_length=1)
+    plane_key_ref: str
+    states: tuple[NonBlank, ...] = Field(min_length=1)
 
 
-class TokenEntry(BaseModel):
+class TokenEntry(Token):
     """One entry of `tokens`: how to resolve the bearer value, and its scope."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    token_ref: NonBlank
-    name: NonBlank
-    grant: GrantName | None = None
-    permissions: frozenset[Permission] | None = None
-    upstream: NonBlank | None = None
-    projects: list[NonBlank] = Field(min_length=1)
+    token_ref: str
 
 
 class PlaneConfig(BaseModel):
     """The `plane` block: where Plane is, not how to authenticate to it."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
 
     url: Origin
     host_header: HostHeader | None = None
@@ -380,18 +407,41 @@ class PlaneConfig(BaseModel):
 class ConfigFile(BaseModel):
     """The on-disk `config.json`: policy, with secrets named rather than held."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
 
     plane: PlaneConfig
-    mcp_allowed_hosts: list[NonBlank] = Field(default_factory=lambda: list(_DEFAULT_MCP_HOSTS))
+    mcp_allowed_hosts: tuple[NonBlank, ...] = _DEFAULT_MCP_HOSTS
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
-    upstreams: dict[NonBlank, PlaneUpstreamRef] = Field(min_length=1)
-    tokens: dict[NonBlank, TokenEntry] = Field(min_length=1)
+    upstreams: PolicyMap[NonBlank, PlaneUpstreamRef]
+    tokens: PolicyMap[NonBlank, TokenEntry]
 
     @model_validator(mode="after")
     def _check(self) -> ConfigFile:
         if not self.mcp_allowed_hosts:
             raise ValueError("mcp_allowed_hosts must name at least one host")
+        refs: dict[str, str] = {}
+        token_names: set[str] = set()
+        token_refs: set[str] = set()
+        for name, upstream in self.upstreams.items():
+            _check_list(f"upstream {name!r}", upstream.states, "state")
+            ref = upstream.plane_key_ref
+            try:
+                var = plane_variable(ref)
+            except SecretError as exc:
+                raise ValueError(f"invalid Plane key reference for {name!r}: {exc}") from None
+            if refs.setdefault(var, ref) != ref:
+                raise ValueError(f"ambiguous Plane key references {refs[var]!r} and {ref!r} both use {var}")
+        for name, entry in self.tokens.items():
+            try:
+                secret_name(entry.token_ref)
+            except SecretError as exc:
+                raise ValueError(f"invalid token reference for {name!r}: {exc}") from None
+            if entry.token_ref in token_refs:
+                raise ValueError(f"duplicate token reference {entry.token_ref!r}")
+            if entry.name in token_names:
+                raise ValueError(f"duplicate token name {entry.name!r}")
+            token_refs.add(entry.token_ref)
+            token_names.add(entry.name)
         undefined = sorted({entry.upstream for entry in self.tokens.values() if entry.upstream} - set(self.upstreams))
         if undefined:
             raise ValueError(f"tokens reference undefined upstreams: {', '.join(undefined)}")
@@ -404,31 +454,34 @@ class ConfigFile(BaseModel):
         return self
 
 
-class Settings(BaseModel):
+class Settings(_ResolvedModel):
     """Resolved configuration: the file's policy plus resolved secrets."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
 
     plane_base_url: Origin
     plane_host_header: HostHeader | None = None
     plane_workspace_slug: WorkspaceSlug
-    plane_mcp_allowed_hosts: list[NonBlank] = Field(default_factory=lambda: list(_DEFAULT_MCP_HOSTS))
+    plane_mcp_allowed_hosts: tuple[NonBlank, ...] = _DEFAULT_MCP_HOSTS
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     request_timeout_seconds: float = Field(default=30.0, gt=0)
     request_retries: int = Field(default=2, ge=0, le=10)
 
-    upstreams: dict[NonBlank, Upstream] = Field(min_length=1)
+    upstreams: PolicyMap[NonBlank, Upstream]
     # Bearers are the dictionary keys, so masking the values would not suffice.
-    tokens: dict[str, Token] = Field(min_length=1, exclude=True, repr=False)
+    tokens: PolicyMap[str, Token] = Field(exclude=True, repr=False)
 
-    @model_validator(mode="after")
-    def _check(self) -> Settings:
+    def model_post_init(self, context: Any) -> None:
         if not self.plane_mcp_allowed_hosts:
             raise ValueError("plane_mcp_allowed_hosts must name at least one host")
+        plane_keys = {upstream.plane_key.get_secret_value() for upstream in self.upstreams.values()}
         for bearer, entry in self.tokens.items():
+            if bearer in plane_keys:
+                raise ValueError(f"token {entry.name!r} must not reuse a Plane key")
             if len(bearer) < 32:
                 raise ValueError(f"token {entry.name!r} is shorter than 32 characters")
-        return self
+            if not bearer.isascii() or not bearer.isprintable() or " " in bearer:
+                raise ValueError(f"token {entry.name!r} must be printable ASCII without whitespace")
+            if (entry.upstream or "default") not in self.upstreams:
+                raise ValueError(f"token {entry.name!r} references an undefined upstream")
 
     @property
     def api_prefix(self) -> str:
@@ -481,40 +534,22 @@ class Settings(BaseModel):
         return [entry.name for entry in self.tokens.values()]
 
 
-# `Settings` refers to `Upstream`/`Token` before they are defined so the file can
-# read in the order it matters; resolve the reference once, at import time.
-Settings.model_rebuild()
-
-
 # --- loading -----------------------------------------------------------------
 
 
 def _resolve(config: ConfigFile, resolver: SecretResolver) -> Settings:
     """Turn the file's references into resolved secrets. Fails on any missing."""
-    upstreams: dict[str, Upstream] = {}
-    for name, ref in config.upstreams.items():
-        try:
-            plane_key = resolver.plane_key(ref.plane_key_ref)
-        except SecretError as exc:
-            raise ConfigError(str(exc)) from exc
-        upstreams[name] = Upstream(plane_key=plane_key, states=ref.states)
-
-    tokens: dict[str, Token] = {}
-    for entry in config.tokens.values():
-        try:
-            bearer = resolver.token(entry.token_ref)
-        except SecretError as exc:
-            raise ConfigError(str(exc)) from exc
-        value = bearer.get_secret_value()
-        if value in tokens:
-            raise ConfigError("duplicate bearer credential; use a distinct token for each client")
-        tokens[value] = Token(
-            name=entry.name,
-            grant=entry.grant,
-            permissions=entry.permissions,
-            upstream=entry.upstream,
-            projects=entry.projects,
-        )
+    try:
+        refs = dict.fromkeys(item.plane_key_ref for item in config.upstreams.values())
+        keys = {ref: resolver.plane_key(ref) for ref in refs}
+        bearers = resolver.tokens(entry.token_ref for entry in config.tokens.values())
+    except SecretError as exc:
+        raise ConfigError(str(exc)) from None
+    upstreams = {
+        name: Upstream(plane_key=keys[item.plane_key_ref], states=item.states)
+        for name, item in config.upstreams.items()
+    }
+    tokens = {bearers[entry.token_ref].get_secret_value(): entry for entry in config.tokens.values()}
 
     return Settings(
         plane_base_url=config.plane.url,
@@ -527,6 +562,25 @@ def _resolve(config: ConfigFile, resolver: SecretResolver) -> Settings:
     )
 
 
+def parse_json(text: str) -> Any:
+    """Reject repeated keys before JSON or model normalization can hide them."""
+
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key != key.strip():
+                raise ConfigError("JSON keys cannot have surrounding whitespace")
+            if key in result:
+                raise ConfigError(f"duplicate JSON key {key!r}")
+            result[key] = value
+        return result
+
+    try:
+        return json.loads(text, object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        raise ConfigError("cannot read JSON; check syntax and nesting") from None
+
+
 def load_config_file(
     path: Path | None = None,
     *,
@@ -537,12 +591,14 @@ def load_config_file(
 
     source = environ if environ is not None else os.environ
     chosen = path or Path(source.get("PLANE_CONFIG_FILE", DEFAULT_CONFIG_FILE))
-    if not chosen.is_file():
+    if not chosen.is_file() or chosen.is_symlink():
         raise ConfigError(f"missing configuration file {chosen}; run setup or restore your configuration")
     try:
-        raw: Any = json.loads(chosen.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-        raise ConfigError(f"cannot read {chosen}: {exc}") from exc
+        if chosen.stat().st_nlink != 1:
+            raise ConfigError(f"expected a regular, unlinked configuration file at {chosen}")
+        raw = parse_json(chosen.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError):
+        raise ConfigError(f"cannot read {chosen}; check permissions and UTF-8 encoding") from None
     try:
         return ConfigFile.model_validate(raw)
     except ValidationError as exc:
