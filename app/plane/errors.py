@@ -29,6 +29,10 @@ class StateNotFound(PlaneConfigError):
     """No state with that id exists on the project."""
 
 
+class NothingToUpdate(PlaneConfigError):
+    """An update was requested with no fields to change."""
+
+
 class WriteNotAllowed(PlaneConfigError):
     """The caller's consumer profile does not permit writes."""
 
