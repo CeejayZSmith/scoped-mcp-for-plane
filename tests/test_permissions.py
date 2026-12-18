@@ -33,11 +33,18 @@ class Recorder:
             {"id": STATE_TODO, "name": "Todo", "group": "unstarted"},
             {"id": STATE_DONE, "name": "Done", "group": "completed"},
         ]
+        self.next_states: list[dict[str, Any]] | None = None
 
     async def handle(self, request: httpx2.Request) -> httpx2.Response:
         self.requests.append(request)
         path = request.url.path
         if path.endswith("/states/"):
+            if self.next_states is not None:
+                if request.url.params.get("cursor") == "100:1:0":
+                    return httpx2.Response(200, json={"results": self.next_states})
+                return httpx2.Response(
+                    200, json={"results": self.states, "next_cursor": "100:1:0", "next_page_results": True}
+                )
             return httpx2.Response(200, json={"results": self.states})
         if request.method == "DELETE":
             return httpx2.Response(204)
@@ -317,6 +324,20 @@ async def test_unreliable_state_metadata_blocks_even_wildcards(
     result = await call_as(server, who, tool, {"project_id": PROJECT, **WRITES[tool], "state_id": STATE_TODO})
     assert result.is_error and "cannot verify" in result.content[0].text
     assert [request.method for request in plane.requests] == ["GET"]
+
+
+async def test_duplicate_state_on_later_page_is_visible_to_write_guard(server: GuardedServer, plane: Recorder) -> None:
+    plane.next_states = [{"id": STATE_TODO, "name": "Done", "group": "completed"}]
+    who = token(grant="maintainer", upstream="review")
+    states = await reads.list_states(reviewable_settings(), who, PROJECT)
+    assert [state.id for state in states] == [STATE_TODO, STATE_DONE]
+    plane.requests.clear()
+
+    result = await call_as(
+        server, who, "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "state_id": STATE_TODO}
+    )
+    assert result.is_error and "cannot verify" in result.content[0].text
+    assert [request.method for request in plane.requests] == ["GET", "GET"]
 
 
 @pytest.mark.parametrize(

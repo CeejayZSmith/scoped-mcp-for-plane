@@ -18,14 +18,13 @@ from typing import Any
 from weakref import WeakValueDictionary
 
 from app.config import Settings, Token
-from app.permissions import FIELD_PERMISSIONS
+from app.permissions import check_fields
 from app.plane.client import PlaneClient
 from app.plane.errors import (
     DeleteNotConfirmed,
     ModuleNotApplied,
     ModuleNotFound,
     NothingToUpdate,
-    PermissionDenied,
     PlaneError,
     PlaneNotFound,
     PlaneWriteUnconfirmed,
@@ -42,16 +41,16 @@ _move_locks: WeakValueDictionary[tuple[str, str], Lock] = WeakValueDictionary()
 
 def _check_fields(token: Token, body: CreateWorkItem | UpdateWorkItem, module_id: str | None) -> None:
     """Check all supplied fields, including empty lists, before any lookup."""
-    supplied = {
-        "state_id": body.state_id,
-        "priority": body.priority,
-        "label_ids": body.labels,
-        "module_id": module_id,
-        "assignee_ids": body.assignees,
-    }
-    for field, permission in FIELD_PERMISSIONS.items():
-        if supplied[field] is not None and not token.can(permission):
-            raise PermissionDenied(f"this token may not set {field!r}; it needs {permission!r}")
+    check_fields(
+        token.effective_permissions,
+        {
+            "state_id": body.state_id,
+            "priority": body.priority,
+            "label_ids": body.labels,
+            "module_id": module_id,
+            "assignee_ids": body.assignees,
+        },
+    )
 
 
 def _client(settings: Settings, token: Token) -> PlaneClient:

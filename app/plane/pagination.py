@@ -97,12 +97,15 @@ async def iter_pages(
     params: Mapping[str, Any] | None = None,
     per_page: int = PER_PAGE_DEFAULT,
     max_pages: int = DEFAULT_MAX_PAGES,
+    deduplicate: bool = True,
 ) -> AsyncIterator[list[dict[str, Any]]]:
     """Yield each page's rows until the list is exhausted.
 
     `fetch` is called with the query parameters for one page and returns the
     decoded envelope or array. It is passed in so that this module never imports the
     HTTP client, and the loop can be tested without a network.
+    A caller checking ID uniqueness can request all rows, including repeats,
+    and continue past duplicate pages subject to the cursor and page limits.
     """
     if per_page < 1:
         raise PaginationError(0, "per_page must be at least 1")
@@ -125,21 +128,23 @@ async def iter_pages(
         else:
             raise PaginationError(0, "unexpected list response: expected a JSON array or paginated object")
 
-        unique_rows = []
-        for row in rows:
-            row_id = row.get("id")
-            if row_id:
-                key = str(row_id)
-                if key in seen_ids:
-                    continue
-                seen_ids.add(key)
-            unique_rows.append(row)
+        if deduplicate:
+            unique_rows = []
+            for row in rows:
+                row_id = row.get("id")
+                if row_id:
+                    key = str(row_id)
+                    if key in seen_ids:
+                        continue
+                    seen_ids.add(key)
+                unique_rows.append(row)
 
-        # Some CE versions repeat the first page for every cursor. An empty
-        # page is different: a new cursor may still lead to more records.
-        if rows and not unique_rows:
-            return
-        yield unique_rows
+            # Some CE versions repeat the first page for every cursor. An empty
+            # page is different: a new cursor may still lead to more records.
+            if rows and not unique_rows:
+                return
+            rows = unique_rows
+        yield rows
 
         if not more or not isinstance(cursor, str) or not cursor.strip() or cursor in seen_cursors:
             return

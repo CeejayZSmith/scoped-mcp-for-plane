@@ -1,8 +1,8 @@
 """The MCP server: tool registration and per-token filtering.
 
-Business rules do not live here. Handlers parse arguments, resolve the caller's
-token, and call one service function. Every access decision is made by
-`Settings` (allowlists, state gate, permissions).
+Handlers parse arguments, resolve the caller's token, and call service
+functions. Discovery and dispatch use the permission catalogue, and services
+enforce permissions and scope independently.
 
 Two guarantees are structural rather than conventional:
 
@@ -24,6 +24,7 @@ from mcp.types import Tool
 from app.auth import current_token
 from app.config import Settings, Token
 from app.permissions import TOOL_PERMISSIONS as TOOL_PERMISSIONS
+from app.permissions import may_use_tool
 
 
 class GuardedServer(MCPServer):
@@ -65,11 +66,7 @@ class GuardedServer(MCPServer):
 
 def may_use(token: Token, tool_name: str) -> bool:
     """Whether `token` holds the permission that gates `tool_name`."""
-    permission = TOOL_PERMISSIONS.get(tool_name)
-    if permission is None:
-        # An unregistered tool is never callable. Fail closed.
-        return False
-    return token.can(permission)
+    return may_use_tool(token.effective_permissions, tool_name)
 
 
 def current_user() -> Token:

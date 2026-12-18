@@ -13,6 +13,7 @@ from typing import Any, get_args
 from pydantic import ValidationError
 
 from app.config import Settings, Token
+from app.permissions import check_state_change
 from app.plane.client import PlaneClient
 from app.plane.errors import PermissionDenied, PlaneUpstreamError, StateNotFound
 from app.plane.schemas import LabelRef, MemberRef, Module, Project, StateGroup, StateRef, WorkItem
@@ -51,10 +52,12 @@ async def list_states(settings: Settings, token: Token, project_id: str) -> list
     return await _project_states(settings, token, project_id)
 
 
-async def _project_states(settings: Settings, token: Token, project_id: str) -> list[StateRef]:
+async def _project_states(
+    settings: Settings, token: Token, project_id: str, *, deduplicate: bool = True
+) -> list[StateRef]:
     """Internal state checks need no permission to expose the state catalogue."""
     async with _client(settings, token) as plane:
-        rows = await plane.list_states(project_id)
+        rows = await plane.list_states(project_id, deduplicate=deduplicate)
     return [StateRef.model_validate(row) for row in rows]
 
 
@@ -178,26 +181,11 @@ async def list_comments(settings: Settings, token: Token, project_id: str, issue
 
 
 async def require_settable_state(settings: Settings, token: Token, project_id: str, state_id: str) -> StateRef:
-    """Look up a state and enforce the upstream's state allowlist.
-
-    Read, but owned by the security rules: the write path must not be able to
-    reach the state gate without going through here.
-
-    Two independent gates, unchanged in spirit from the group denylist they
-    replace:
-
-    1. the state's *name* must be in the upstream's `states` list (`"*"` allows
-       any), which is the operator's gate;
-    2. a `completed`-group state also needs `state:set-completed` on the token,
-       which is the capability gate.
-
-    State names are per project in Plane, and startup cannot know them, so a
-    name the allowlist does not cover is refused here with the allowed list in
-    the message.
-    """
+    """Verify the target state in Plane and apply the state-change policy."""
     settings.check_project(token, project_id)
     try:
-        states = await _project_states(settings, token, project_id)
+        # Authorization needs to see ambiguous IDs even if normal lists hide repeats.
+        states = await _project_states(settings, token, project_id, deduplicate=False)
     except ValidationError:
         raise PermissionDenied("cannot verify state metadata returned by Plane") from None
     matches = [state for state in states if state.id == state_id]
@@ -206,7 +194,5 @@ async def require_settable_state(settings: Settings, token: Token, project_id: s
     state = matches[0]
     if len(matches) != 1 or not state.name.strip() or state.group not in get_args(StateGroup):
         raise PermissionDenied(f"cannot verify a unique state name and group for {state_id!r}")
-    settings.check_state(settings.upstream_for(token), state.name)
-    if state.group == "completed" and not token.can("state:set-completed"):
-        raise PermissionDenied(f"state {state.name!r} completes work; this token does not hold 'state:set-completed'")
+    check_state_change(settings.upstream_for(token).states, token.effective_permissions, state.name, state.group)
     return state

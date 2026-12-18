@@ -1,7 +1,6 @@
-"""Configuration and the security rules derived from it.
+"""Configuration models, loading and secret resolution.
 
-Policy models use the vocabulary in `app.permissions`. Handlers delegate
-access checks to these models and the service layer.
+The resolved models adapt configuration data to the rules in `app.permissions`.
 
 Three ideas shape the file:
 
@@ -48,16 +47,16 @@ from pydantic import (
     model_validator,
 )
 
+from app import permissions as policy
 from app.permissions import (
     GRANTS,
     PERMISSIONS,
-    TOOL_PERMISSIONS,
+    WILDCARD,
     GrantName,
     Permission,
     check_permissions,
     current_permission,
 )
-from app.plane.errors import PermissionDenied, ProjectNotAllowed, StateNotInAllowlist
 from app.plane.schemas import ResourceId
 from app.secrets import SecretError, SecretResolver, plane_variable, secret_name
 
@@ -72,9 +71,6 @@ __all__ = [
     "Upstream",
     "load_settings",
 ]
-
-# Any single element of a list may be "*", meaning "no restriction here".
-WILDCARD = "*"
 
 
 class ConfigError(RuntimeError):
@@ -108,10 +104,6 @@ def _check_list(owner: str, values: tuple[str, ...], what: str) -> None:
         raise ValueError(f"{owner} must list at least one {what} (or '*')")
     if WILDCARD in values and len(values) > 1:
         raise ValueError(f"{owner} mixes '*' with explicit {what}s: use '*' alone or list them")
-
-
-def _is_wildcard(values: tuple[str, ...]) -> bool:
-    return WILDCARD in values
 
 
 class _ResolvedModel(BaseModel):
@@ -162,10 +154,10 @@ class Upstream(_ResolvedModel):
 
     @property
     def allows_any_state(self) -> bool:
-        return _is_wildcard(self.states)
+        return WILDCARD in self.states
 
     def allows_state(self, name: str) -> bool:
-        return self.allows_any_state or name in self.states
+        return policy.allows_value(self.states, name)
 
 
 class Token(BaseModel):
@@ -193,11 +185,11 @@ class Token(BaseModel):
         if self.grant is not None:
             return GRANTS[self.grant]
         assert self.permissions is not None  # guaranteed by the model validator
-        return frozenset(self.permissions)
+        return self.permissions
 
     @property
     def allows_any_project(self) -> bool:
-        return _is_wildcard(self.projects)
+        return WILDCARD in self.projects
 
     def can(self, permission: str) -> bool:
         return permission in self.effective_permissions
@@ -357,30 +349,16 @@ class Settings(_ResolvedModel):
         return frozenset(project for project in token.projects if project != WILDCARD)
 
     def check_project(self, token: Token, project_id: str) -> None:
-        # A wildcard defers to Plane: the upstream key's own access is the
-        # boundary, and a project it cannot reach fails at Plane, not here.
-        if token.allows_any_project:
-            return
-        if project_id not in self.projects_for(token):
-            raise ProjectNotAllowed(f"project {project_id!r} is not in the allowlist for this token")
+        policy.check_project(token.projects, project_id)
 
     def check_can(self, token: Token, permission: str) -> None:
-        if not token.can(permission):
-            raise PermissionDenied(f"token {token.name!r} does not hold {permission!r}")
+        policy.check_can(token.name, token.effective_permissions, permission)
 
     def check_tool(self, token: Token, tool: str, project_id: str | None = None) -> None:
-        """Enforce the same tool permission at dispatch and at the service boundary."""
-        self.check_can(token, TOOL_PERMISSIONS[tool])
-        if project_id is not None:
-            self.check_project(token, project_id)
+        policy.check_tool(token.name, token.effective_permissions, token.projects, tool, project_id)
 
     def check_state(self, upstream: Upstream, state_name: str) -> None:
-        if not upstream.allows_state(state_name):
-            allowed = ", ".join(upstream.states)
-            raise StateNotInAllowlist(
-                f"state {state_name!r} is not in the allowlist for this upstream (allowed: {allowed}). "
-                "If the state exists under another name on this project, adjust the upstream's 'states'."
-            )
+        policy.check_state(upstream.states, state_name)
 
     def token_for(self, bearer: str) -> Token | None:
         """Constant-time bearer lookup.

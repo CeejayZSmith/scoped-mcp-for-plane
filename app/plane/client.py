@@ -148,9 +148,7 @@ class PlaneClient:
     ) -> dict[str, Any]: ...
 
     @overload
-    async def _request(
-        self, method: str, path: str, *, allow_empty: bool = False, **kwargs: Any
-    ) -> object: ...
+    async def _request(self, method: str, path: str, *, allow_empty: bool = False, **kwargs: Any) -> object: ...
 
     async def _request(
         self,
@@ -198,9 +196,13 @@ class PlaneClient:
 
         return fetch
 
-    async def list_all(self, path: str, *, params: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+    async def list_all(
+        self, path: str, *, params: Mapping[str, Any] | None = None, deduplicate: bool = True
+    ) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
-        async for page in iter_pages(self._fetcher(path), params=params, per_page=PER_PAGE_DEFAULT):
+        async for page in iter_pages(
+            self._fetcher(path), params=params, per_page=PER_PAGE_DEFAULT, deduplicate=deduplicate
+        ):
             rows.extend(page)
         return rows
 
@@ -222,8 +224,8 @@ class PlaneClient:
             raise PlaneResponseError(0, "unexpected module payload") from None
         return rows
 
-    async def list_states(self, project_id: str) -> list[dict[str, Any]]:
-        return await self.list_all(STATES.format(project_id=project_id))
+    async def list_states(self, project_id: str, *, deduplicate: bool = True) -> list[dict[str, Any]]:
+        return await self.list_all(STATES.format(project_id=project_id), deduplicate=deduplicate)
 
     async def list_labels(self, project_id: str) -> list[dict[str, Any]]:
         return await self.list_all(LABELS.format(project_id=project_id))
