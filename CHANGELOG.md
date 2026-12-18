@@ -41,21 +41,18 @@ the withdrawn environment variables.
 
 ### Fixed
 
-- **compose declared secrets by hand, so it drifted from `config.json`.**
-  `compose.yaml` listed Docker `secrets:` for `agent`/`tokens` only, so a
-  three-role config found `/run/secrets/coder` as an empty directory
-  (`Permission denied`). `sync-secrets.sh` now rewrites compose's secret list
-  from `config.json`'s `plane_key_ref`s plus `tokens`; both setup scripts call
-  it. Secrets stay Docker `secrets:` (copied into `/run/secrets/` with the
-  container's own ownership) rather than a bind-mounted directory: a directory
-  mount keeps the host owner, which forces every host secret to be world
-  readable for uid 10001 to read it.
+- **First-run deploy needed a manual chmod.** Secrets were Docker `secrets:`,
+  and compose had to list every upstream by hand: it drifted from `config.json`,
+  and a missing name made Docker create an empty directory at `/run/secrets/<ref>`
+  (`Permission denied`). The whole `.secrets/` directory is now bind-mounted at
+  `/run/secrets`, so compose needs no secret list at all. The setup scripts set
+  the directory `711` and the files `640` owned by group `0` (the container's
+  gid), so uid 10001 can read them without any manual step and without making
+  them world-readable; if `chgrp 0` is not permitted they fall back to `644`.
 - **`setup.sh` / `setup-roles.sh` left `config.json` at mode 600**, inherited
-  from the script's `umask 077`. The container runs as uid 10001 and bind-mounts
-  that file, so startup failed with `PermissionError: /app/config.json`. The
-  scripts now `chmod 644 config.json` after writing it; it holds no secrets.
-  `.secrets/` is `700` and its files stay `600`, which is safe because the
-  container reads Docker's copy, not these files.
+  from the script's `umask 077`. The container bind-mounts that file, so startup
+  failed with `PermissionError: /app/config.json`. Both now `chmod 644` it; it
+  holds no secrets.
 
 ## 2026-12-10 — fix: `module_id` was silently ignored, and no read exposed modules
 

@@ -204,15 +204,17 @@ Resolution order for each secret, first that exists wins:
 
 1. the environment variable (`PLANE_KEY__<REF>`, `MCP_TOKEN__<ref>`);
 2. `<VAR>_FILE`, a path to a file holding it;
-3. `/run/secrets/<name>` (Docker `secrets:`);
+3. `/run/secrets/<name>` (compose mounts `.secrets/` there);
 4. `./.secrets/<name>`.
 
 The upstream named `default` also accepts `PLANE_API_KEY`, which is what the
 quick-start script relies on. Setting both a variable and its `_FILE`, or a
 variable to a blank value, is an error, not a fall-through. Under compose the
-secrets arrive through Docker `secrets:`, which Docker copies into
-`/run/secrets/` with its own ownership, so `.secrets/` stays `600` on the host
-and the server never writes to it.
+secrets arrive because compose bind-mounts `.secrets/` at `/run/secrets`. The
+setup scripts set the directory `711` (searchable, not listable) and the files
+`640` with group `0`, matching the container's gid, so no manual chmod is ever
+needed and no secret is world-readable. If the host user cannot `chgrp 0`, the
+scripts fall back to `644` files so first-run deploy still works.
 
 ### Three roles
 
@@ -257,12 +259,10 @@ docker compose up -d
 docker compose logs -f
 ```
 
-`config.json` is bind-mounted read-only; the secrets are Docker `secrets:`,
-copied into `/run/secrets/` with the container's own ownership so `.secrets/`
-can stay `600` on the host. `sync-secrets.sh` rewrites compose's secret list
-from `config.json`, so adding an upstream never leaves compose declaring fewer
-secrets than the config refers to (which Docker turns into an empty directory
-and a `Permission denied`). Changing a grant or a state list is an edit to
+`config.json` and `.secrets/` are bind-mounted read-only (`/app/config.json`
+and `/run/secrets`). Because the directory is mounted whole, compose declares no
+per-secret list and cannot drift from `config.json`: add an upstream and its file
+is found without editing compose. Changing a grant or a state list is an edit to
 `config.json`; rotating a key or a token is a change under `.secrets/`. Either
 way, `docker compose up -d` applies it.
 
