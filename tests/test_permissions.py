@@ -28,6 +28,7 @@ class Recorder:
 
     def __init__(self) -> None:
         self.requests: list[httpx2.Request] = []
+        self.item: dict[str, Any] = {"id": ISSUE, "name": "x"}
         self.states: list[dict[str, Any]] = [
             {"id": STATE_TODO, "name": "Todo", "group": "unstarted"},
             {"id": STATE_DONE, "name": "Done", "group": "completed"},
@@ -42,18 +43,18 @@ class Recorder:
             return httpx2.Response(204)
         if path.endswith("/archived-issues/") or path.endswith("/members/"):
             return httpx2.Response(200, json={"results": [], "next_page_results": False})
-        if request.method in ("POST", "PATCH") or path.endswith(f"/issues/{ISSUE}/"):
-            # Echo the body, as Plane does: the write check reads state back.
+        if request.method in ("POST", "PATCH"):
             sent = json.loads(request.content) if request.content else {}
-            state = sent.get("state_id")
-            body: dict[str, Any] = {"id": ISSUE, "name": sent.get("name", "x")}
+            state = sent.pop("state_id", None)
             if state is not None:
-                body["state"] = {
+                sent["state"] = {
                     "id": state,
                     "name": "state",
                     "group": "completed" if state == STATE_DONE else "unstarted",
                 }
-            return httpx2.Response(200, json=body)
+            self.item.update(sent)
+        if request.method in ("POST", "PATCH") or path.endswith(f"/issues/{ISSUE}/"):
+            return httpx2.Response(200, json=self.item)
         return httpx2.Response(200, json={"results": [], "next_page_results": False})
 
     def transport(self) -> httpx2.MockTransport:

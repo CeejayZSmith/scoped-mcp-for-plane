@@ -12,7 +12,10 @@ its keep:
 
 from __future__ import annotations
 
+from asyncio import Lock
+from contextlib import nullcontext
 from typing import Any
+from weakref import WeakValueDictionary
 
 from app.config import Settings, Token
 from app.permissions import FIELD_PERMISSIONS
@@ -25,12 +28,16 @@ from app.plane.errors import (
     PermissionDenied,
     PlaneError,
     PlaneNotFound,
-    PlaneUpstreamError,
     PlaneWriteUnconfirmed,
-    StateNotApplied,
+    WorkItemFieldsNotApplied,
+    WriteVerificationFailed,
 )
 from app.plane.schemas import CreateComment, CreateWorkItem, UpdateWorkItem, WorkItem
 from app.services import reads
+
+# Two moves through this process must not remove one another's destinations.
+# Keep a lock only while a caller holds or awaits it.
+_move_locks: WeakValueDictionary[tuple[str, str], Lock] = WeakValueDictionary()
 
 
 def _check_fields(token: Token, body: CreateWorkItem | UpdateWorkItem, module_id: str | None) -> None:
@@ -69,33 +76,22 @@ async def create_work_item(
             # Prove the module exists *before* creating, so a typo cannot leave
             # an orphan work item behind (NOTES.md F10).
             await _require_module_exists(plane, project_id, module_id)
-        row = await plane.create_work_item(project_id, body.payload())
-        item_id = _created_id(row)
+        item = WorkItem.model_validate(await plane.create_work_item(project_id, body.payload()))
+        context = f"Work item {item.id} was created."
+        if module_id is not None or any(value is not None for value in (body.state_id, body.labels, body.assignees)):
+            item = await _read_written_item(plane, project_id, item.id, context)
+        context = _confirm_fields(item, body, context)
         if module_id is not None:
             try:
-                # Membership is a relation, set by its own call, not an issue
-                # field (NOTES.md F10).
-                await _assign_module(plane, project_id, module_id, item_id)
+                await plane.add_work_item_to_module(project_id, module_id, item.id)
             except PlaneWriteUnconfirmed as exc:
-                raise ModuleNotApplied(f"Work item {item_id} was created. Module assignment: {exc}") from exc
+                raise WriteVerificationFailed(f"{context} Module assignment to {module_id}: {exc}") from exc
             except PlaneError as exc:
-                if not token.can("work_item:delete"):
-                    raise ModuleNotApplied(
-                        f"Work item {item_id} was created but module assignment failed. "
-                        "No cleanup attempted: this token lacks 'work_item:delete'. Check membership before retrying."
-                    ) from exc
-                await _roll_back_create(plane, project_id, item_id)
-                raise
-        if body.state_id is not None or module_id is not None:
-            # The create response does not always expand `state` or reflect the
-            # new membership; a follow-up read is cheap next to an item silently
-            # filed in the wrong state or module.
-            row = await plane.get_work_item(project_id, item_id)
-        item = WorkItem.model_validate(row)
-        if module_id is not None:
-            item = await _attach_modules(plane, project_id, item)
-        _require_state_applied(item, body.state_id)
-        _require_module_applied(item, module_id)
+                recovery = await _recover_create(plane, token, project_id, item.id)
+                raise ModuleNotApplied(f"{context} Module assignment to {module_id} failed: {exc}. {recovery}") from exc
+            modules = await _read_membership(plane, project_id, item.id, context)
+            _require_module_applied(modules, module_id, context)
+            item = item.with_modules(list(modules.values()))
     return item
 
 
@@ -115,27 +111,76 @@ async def update_work_item(
     payload = body.payload()
     if not payload and module_id is None:
         raise NothingToUpdate("nothing to update: supply at least one field")
-    async with _client(settings, token) as plane:
-        if payload:
-            row = await plane.update_work_item(project_id, issue_id, payload)
-        else:
-            row = await plane.get_work_item(project_id, issue_id)
-        item = WorkItem.model_validate(row)
+    move_lock = _move_locks.setdefault((project_id, issue_id), Lock()) if module_id is not None else nullcontext()
+    async with move_lock, _client(settings, token) as plane:
         if module_id is not None:
-            await _assign_module(plane, project_id, module_id, issue_id)
-        # The PATCH response never carries module membership, and leaving it out
-        # of a state-only update made a retained module look removed. The write
-        # response is read back from the relation, the same as a read.
-        item = await _attach_modules(plane, project_id, item)
-    _require_state_applied(item, body.state_id)
-    _require_module_applied(item, module_id)
-    return item
+            await _require_module_exists(plane, project_id, module_id)
+        if payload:
+            try:
+                await plane.update_work_item(project_id, issue_id, payload)
+            except PlaneWriteUnconfirmed as exc:
+                raise WriteVerificationFailed(f"Update to work item {issue_id}: {exc}") from exc
+            context = f"Plane accepted the field update to work item {issue_id}."
+            item = await _read_written_item(plane, project_id, issue_id, context)
+            context = _confirm_fields(item, body, context)
+            modules = await _read_membership(plane, project_id, issue_id, context)
+        else:
+            item = WorkItem.model_validate(await plane.get_work_item(project_id, issue_id))
+            context = f"Work item {issue_id}."
+            modules = await _membership(plane, project_id, issue_id)
+        if module_id is not None:
+            modules = await _move_module(plane, project_id, issue_id, modules, module_id, context)
+        return item.with_modules(list(modules.values()))
 
 
-async def _attach_modules(plane: PlaneClient, project_id: str, item: WorkItem) -> WorkItem:
-    """Read an item's module membership from the relation and attach it."""
-    membership = await reads.module_membership(plane, project_id)
-    return item.with_modules(membership.get(item.id, []))
+async def _read_written_item(plane: PlaneClient, project_id: str, issue_id: str, context: str) -> WorkItem:
+    try:
+        row = await plane.get_work_item(project_id, issue_id)
+    except PlaneError as exc:
+        raise WriteVerificationFailed(
+            f"{context} Item verification failed: {exc}. Check Plane before retrying."
+        ) from exc
+    if row["id"] != issue_id:
+        raise WriteVerificationFailed(f"{context} Read-back returned a different item. Check Plane before retrying.")
+    return WorkItem.model_validate(row)
+
+
+def _confirm_fields(item: WorkItem, body: CreateWorkItem | UpdateWorkItem, context: str) -> str:
+    confirmed = []
+    missing = []
+    mismatches = []
+    for field, wanted, actual in (
+        ("state", body.state_id, item.state_id),
+        ("labels", sorted(set(body.labels)) if body.labels is not None else None, sorted(set(item.label_ids))),
+        (
+            "assignees",
+            sorted(set(body.assignees)) if body.assignees is not None else None,
+            sorted(set(item.assignee_ids)),
+        ),
+    ):
+        if wanted is None:
+            continue
+        if field not in item.model_fields_set:
+            missing.append(field)
+        elif actual != wanted:
+            mismatches.append(f"{field}: stored {actual!r}, requested {wanted!r}")
+        else:
+            confirmed.append(f"{field}={actual!r}")
+    for field in ("name", "description_html", "priority"):
+        wanted = getattr(body, field)
+        if wanted is not None and field in item.model_fields_set and getattr(item, field) == wanted:
+            confirmed.append(field)
+    if confirmed:
+        context += f" Confirmed fields: {', '.join(confirmed)}."
+    if mismatches:
+        context += f" Requested fields not applied: {'; '.join(mismatches)}."
+    if missing:
+        raise WriteVerificationFailed(
+            f"{context} Verification failed: read-back omitted {', '.join(missing)}. Check Plane before retrying."
+        )
+    if mismatches:
+        raise WorkItemFieldsNotApplied(context)
+    return context
 
 
 async def _require_module_exists(plane: PlaneClient, project_id: str, module_id: str) -> None:
@@ -146,66 +191,88 @@ async def _require_module_exists(plane: PlaneClient, project_id: str, module_id:
     raise ModuleNotFound(f"no module {module_id!r} on project {project_id!r}")
 
 
-async def _roll_back_create(plane: PlaneClient, project_id: str, issue_id: str) -> None:
-    """Delete a freshly created item whose module could not be set.
-
-    A create that fails after the item exists must not leave the orphan behind
-    (NOTES.md F10); the original error is what the caller sees.
-    """
+async def _recover_create(plane: PlaneClient, token: Token, project_id: str, issue_id: str) -> str:
+    """Clean up only after a definite assignment rejection, with the caller's delete grant."""
+    if not token.can("work_item:delete"):
+        return "Item retained: cleanup requires 'work_item:delete'. Reconcile the existing item before retrying."
     try:
-        await plane.delete_work_item(project_id, issue_id)
-    except PlaneError:
-        # Rollback is best-effort; the caller's error is the one that matters,
-        # and a delete that did not take is caught by its own confirm-read.
-        pass
+        await _delete_and_confirm(plane, project_id, issue_id)
+    except PlaneError as exc:
+        return f"Cleanup failed: {exc}. Check the item in Plane before retrying."
+    return "Cleanup confirmed: the item is no longer readable."
 
 
-async def _assign_module(plane: PlaneClient, project_id: str, module_id: str, issue_id: str) -> None:
-    """Put a work item in a module, its only module.
-
-    A `module_id` means "file it here", so any other module membership is
-    removed first: an item that quietly stays in two modules is the same class
-    of silent lie as a state that did not stick (NOTES.md F10).
-    """
-    for current in await plane.list_modules(project_id):
-        if current["id"] != module_id:
-            if issue_id in await plane.list_module_work_item_ids(project_id, current["id"]):
-                await plane.remove_work_item_from_module(project_id, current["id"], issue_id)
-    await plane.add_work_item_to_module(project_id, module_id, issue_id)
+async def _membership(plane: PlaneClient, project_id: str, issue_id: str) -> dict[str, dict[str, str]]:
+    membership = await reads.module_membership(plane, project_id)
+    # Pagination can repeat relation rows. Only one mutation is needed per module.
+    return {module["id"]: module for module in membership.get(issue_id, [])}
 
 
-def _require_module_applied(item: WorkItem, requested: str | None) -> None:
-    if requested is None:
-        return
-    if requested not in item.module_ids:
-        raise ModuleNotApplied(
-            f"Plane accepted the request but the work item is in modules {item.module_ids!r}, not "
-            f"{[requested]!r}: the module assignment was not applied"
+async def _read_membership(
+    plane: PlaneClient, project_id: str, issue_id: str, context: str
+) -> dict[str, dict[str, str]]:
+    try:
+        return await _membership(plane, project_id, issue_id)
+    except PlaneError as exc:
+        raise WriteVerificationFailed(
+            f"{context} Module membership verification failed: {exc}. Check Plane before retrying."
+        ) from exc
+
+
+async def _move_module(
+    plane: PlaneClient,
+    project_id: str,
+    issue_id: str,
+    modules: dict[str, dict[str, str]],
+    target: str,
+    context: str,
+) -> dict[str, dict[str, str]]:
+    obsolete = modules.keys() - {target}
+    if target not in modules:
+        before = f"{context} Last confirmed modules: {sorted(modules)!r}. No removals attempted."
+        try:
+            await plane.add_work_item_to_module(project_id, target, issue_id)
+        except PlaneWriteUnconfirmed as exc:
+            raise WriteVerificationFailed(f"{before} Assignment to {target}: {exc}") from exc
+        except PlaneError as exc:
+            raise ModuleNotApplied(f"{before} Assignment to {target} failed: {exc}") from exc
+        modules = await _read_membership(plane, project_id, issue_id, f"{before} Requested module: {target}.")
+        if target not in modules:
+            raise ModuleNotApplied(
+                f"{before} Stored modules: {sorted(modules)!r}; destination {target} was not applied."
+            )
+
+    # Never remove relationships that appeared after the move began.
+    obsolete &= modules.keys()
+    if obsolete:
+        context += f" Confirmed modules before removals: {sorted(modules)!r}."
+        accepted: list[str] = []
+        for module_id in sorted(obsolete):
+            try:
+                await plane.remove_work_item_from_module(project_id, module_id, issue_id)
+            except PlaneError as exc:
+                failure = (
+                    f"{context} Removal from module {module_id} failed: {exc}. "
+                    f"Plane accepted removals from {accepted!r}."
+                )
+                actual = await _read_membership(plane, project_id, issue_id, failure)
+                # A response can be lost after the removal takes effect.
+                if actual.keys() == {target}:
+                    return actual
+                raise ModuleNotApplied(
+                    f"{failure} Stored modules: {sorted(actual)!r}; requested: {[target]!r}."
+                ) from exc
+            accepted.append(module_id)
+        modules = await _read_membership(
+            plane, project_id, issue_id, f"{context} Plane accepted removals from {accepted!r}."
         )
+    _require_module_applied(modules, target, context)
+    return modules
 
 
-def _created_id(row: dict[str, Any]) -> str:
-    issue_id = row.get("id")
-    if not isinstance(issue_id, str) or not issue_id:
-        raise PlaneUpstreamError(0, "create response carried no work item id")
-    return issue_id
-
-
-def _require_state_applied(item: WorkItem, requested: str | None) -> None:
-    """A write must never report a state Plane did not set (NOTES.md F7).
-
-    Plane accepts a body it half understands: it answers 200 (or 201), moves
-    `updated_at`, and leaves the state alone. The response is the only honest
-    evidence, so a state that did not take is an error, not a success.
-    """
-    if requested is None:
-        return
-    actual = item.state_id
-    if actual != requested:
-        raise StateNotApplied(
-            f"Plane accepted the request but the work item is in state {actual!r}, not {requested!r}: "
-            "the state was not applied (this deployment may use a different state field)"
-        )
+def _require_module_applied(modules: dict[str, dict[str, str]], requested: str, context: str) -> None:
+    if modules.keys() != {requested}:
+        raise ModuleNotApplied(f"{context} Stored modules: {sorted(modules)!r}; requested: {[requested]!r}.")
 
 
 async def create_comment(
@@ -240,11 +307,21 @@ async def delete_work_item(settings: Settings, token: Token, project_id: str, is
     """
     settings.check_tool(token, "delete_work_item", project_id)
     async with _client(settings, token) as plane:
+        await _delete_and_confirm(plane, project_id, issue_id)
+
+
+async def _delete_and_confirm(plane: PlaneClient, project_id: str, issue_id: str) -> None:
+    context = f"Plane accepted the delete of {issue_id}"
+    try:
         await plane.delete_work_item(project_id, issue_id)
-        try:
-            await plane.get_work_item(project_id, issue_id)
-        except PlaneNotFound:
-            return
-    raise DeleteNotConfirmed(
-        f"Plane accepted the delete of {issue_id!r} but the work item is still readable; it was not deleted"
-    )
+    except PlaneWriteUnconfirmed as exc:
+        context = f"Delete of {issue_id} was unconfirmed: {exc}"
+    try:
+        await plane.get_work_item(project_id, issue_id)
+    except PlaneNotFound:
+        return
+    except PlaneError as exc:
+        raise WriteVerificationFailed(
+            f"{context}. Delete verification failed: {exc}. Check Plane before retrying."
+        ) from exc
+    raise DeleteNotConfirmed(f"{context}. Read-back confirms the work item is still readable.")

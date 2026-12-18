@@ -39,12 +39,7 @@ class NothingToUpdate(PlaneConfigError):
 
 
 class ModuleNotApplied(PlaneError):
-    """Plane answered success but the work item is not in the module asked for.
-
-    Module membership is a relation set by a second call; a call that returned
-    success but left the relation unchanged is a failure, not a success (the
-    same rule as StateNotApplied, NOTES.md F7/F10).
-    """
+    """The requested module change was rejected or contradicted by read-back."""
 
 
 class ModuleNotFound(PlaneError):
@@ -55,12 +50,16 @@ class ModuleNotFound(PlaneError):
     """
 
 
-class StateNotApplied(PlaneError):
-    """Plane answered success but the work item is not in the state asked for.
+class WorkItemFieldsNotApplied(PlaneError):
+    """The stored work-item fields differ from the requested values."""
 
-    Plane ignores a state field it does not recognise rather than rejecting it
-    (NOTES.md F7), so the only honest check is the state in the response.
-    """
+
+class ArchiveNotApplied(PlaneError):
+    """The stored archive status contradicts the requested change."""
+
+
+class WriteVerificationFailed(PlaneError):
+    """A follow-up read could not establish the outcome of an acknowledged write."""
 
 
 class DeleteNotConfirmed(PlaneError):

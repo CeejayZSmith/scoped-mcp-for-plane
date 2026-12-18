@@ -143,7 +143,7 @@ def register_write_tools(server: GuardedServer, settings: Settings) -> None:
         """Remove a work item from the active list by archiving it, where supported by the Plane API."""
         token = current_user()
         item: WorkItem = await _guard(settings, token, writes.archive_work_item(settings, token, project_id, issue_id))
-        return _summary_item(item)
+        return {**_summary_item(item), "archived_at": item.archived_at}
 
     @server.tool(title="Restore archived work item", annotations=ADDITIVE)
     async def restore_archived_work_item(project_id: ProjectId, issue_id: IssueId) -> dict[str, Any]:
@@ -152,7 +152,7 @@ def register_write_tools(server: GuardedServer, settings: Settings) -> None:
         item: WorkItem = await _guard(
             settings, token, writes.restore_archived_work_item(settings, token, project_id, issue_id)
         )
-        return _summary_item(item)
+        return {**_summary_item(item), "archived_at": item.archived_at}
 
     @server.tool(title="Delete work item", annotations=DESTRUCTIVE)
     async def delete_work_item(project_id: ProjectId, issue_id: IssueId) -> dict[str, Any]:

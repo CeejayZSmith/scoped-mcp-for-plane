@@ -24,6 +24,7 @@ from pydantic import ValidationError
 
 from app.config import Settings
 from app.plane.errors import (
+    ArchiveNotApplied,
     ArchiveUnavailable,
     PlaneAuthError,
     PlaneNotFound,
@@ -33,6 +34,7 @@ from app.plane.errors import (
     PlaneUpstreamError,
     PlaneValidationError,
     PlaneWriteUnconfirmed,
+    WriteVerificationFailed,
 )
 from app.plane.pagination import PER_PAGE_DEFAULT, PageFetcher, iter_pages
 from app.plane.schemas import Comment, Module, PlaneModel, WorkItem
@@ -292,7 +294,27 @@ class PlaneClient:
                     "archive request rejected; check that the item is in a completed or cancelled state",
                 ) from exc
             raise
-        return await self.get_work_item(project_id, issue_id)
+        context = f"Plane accepted the request to {operation} ({issue_id})"
+        try:
+            row = await self.get_work_item(project_id, issue_id)
+        except PlaneUpstreamError as exc:
+            raise WriteVerificationFailed(
+                f"{context}, but verification failed: {exc}. Check Plane before retrying."
+            ) from exc
+        archived_at = row.get("archived_at")
+        if (
+            row["id"] != issue_id
+            or "archived_at" not in row
+            or (isinstance(archived_at, str) and not archived_at.strip())
+        ):
+            raise WriteVerificationFailed(
+                f"{context}, but read-back did not establish its archive status. Check Plane before retrying."
+            )
+        is_archived = archived_at is not None
+        if is_archived != (method == "POST"):
+            status = "archived" if is_archived else "active"
+            raise ArchiveNotApplied(f"{context}, but read-back confirms it is still {status}.")
+        return row
 
     # --- module membership ---------------------------------------------------
 
@@ -324,8 +346,13 @@ class PlaneClient:
         This accepts both: `issue` when present, else the row's own `id`.
         """
         path = MODULE_ISSUES.format(project_id=project_id, module_id=module_id)
-        rows = await self.list_all(path)
-        return [issue_id for row in rows if (issue_id := _module_work_item_id(row)) is not None]
+        ids = []
+        for row in await self.list_all(path):
+            issue_id = _module_work_item_id(row)
+            if issue_id is None:
+                raise PlaneResponseError(0, "unexpected module membership payload: missing work item ID")
+            ids.append(issue_id)
+        return ids
 
     async def add_work_item_to_module(self, project_id: str, module_id: str, issue_id: str) -> None:
         """Create the module↔issue relation. Membership is not an issue field."""

@@ -28,6 +28,7 @@ class Upstream:
     def __init__(self) -> None:
         self.requests: list[httpx2.Request] = []
         self.deleted = False
+        self.archived_at: str | None = "2026-12-09"
 
     async def handle(self, request: httpx2.Request) -> httpx2.Response:
         self.requests.append(request)
@@ -36,13 +37,15 @@ class Upstream:
             self.deleted = True
             return httpx2.Response(204)
         if request.method == "DELETE" and path.endswith(f"/issues/{ISSUE}/archive/"):
+            self.archived_at = None
             return httpx2.Response(204)
         if request.method == "POST" and path.endswith(f"/issues/{ISSUE}/archive/"):
-            return httpx2.Response(200, json={"archived_at": "2026-12-10"})
+            self.archived_at = "2026-12-10"
+            return httpx2.Response(200, json={"archived_at": self.archived_at})
         if request.method == "GET" and path.endswith(f"/issues/{ISSUE}/"):
             if self.deleted:
                 return httpx2.Response(404, json={"error": "The required object does not exist."})
-            return httpx2.Response(200, json={"id": ISSUE, "name": "x", "archived_at": "2026-12-10"})
+            return httpx2.Response(200, json={"id": ISSUE, "name": "x", "archived_at": self.archived_at})
         return httpx2.Response(404, json={"detail": f"no route {request.method} {path}"})
 
     def transport(self) -> httpx2.MockTransport:
@@ -145,6 +148,7 @@ async def test_archive_posts_to_the_archive_route_and_reads_it_back(server: Guar
     assert not result.is_error, result.content
     assert result.structured_content is not None
     assert result.structured_content["id"] == ISSUE
+    assert result.structured_content["archived_at"] == "2026-12-10"
     assert upstream.methods() == ["POST", "GET"]
 
 
@@ -153,9 +157,44 @@ async def test_restore_deletes_the_archive_route(server: GuardedServer, upstream
         server, "maintainer", "restore_archived_work_item", {"project_id": PROJECT, "issue_id": ISSUE}
     )
     assert not result.is_error, result.content
+    assert result.structured_content["archived_at"] is None
     assert upstream.methods() == ["DELETE", "GET"]
     block = next(request for request in upstream.requests if request.method == "DELETE")
     assert block.url.path.endswith(f"/issues/{ISSUE}/archive/")
+
+
+@pytest.mark.parametrize(
+    ("tool", "method", "status", "read_back", "message"),
+    [
+        ("archive_work_item", "POST", 200, {"archived_at": None}, "still active"),
+        ("restore_archived_work_item", "DELETE", 200, {"archived_at": "2026-12-10"}, "still archived"),
+        ("restore_archived_work_item", "DELETE", 200, {}, "did not establish its archive status"),
+        ("archive_work_item", "POST", 404, {}, "verification failed"),
+    ],
+)
+async def test_archive_read_back_must_establish_the_requested_status(
+    server: GuardedServer,
+    upstream: Upstream,
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+    method: str,
+    status: int,
+    read_back: dict[str, Any],
+    message: str,
+) -> None:
+    original = upstream.handle
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "GET":
+            upstream.requests.append(request)
+            return httpx2.Response(status, json={"id": ISSUE, **read_back})
+        return await original(request)
+
+    monkeypatch.setattr(upstream, "handle", handler)
+    result = await call_as(server, "maintainer", tool, {"project_id": PROJECT, "issue_id": ISSUE})
+    assert result.is_error
+    assert ISSUE in result.content[0].text and message in result.content[0].text
+    assert upstream.methods() == [method, "GET"]
 
 
 async def test_archive_preserves_a_workflow_validation_error(

@@ -106,6 +106,7 @@ class WorkItem(PlaneModel):
     modules: list[ModuleRef] = Field(default_factory=list)
     created_at: str | None = None
     updated_at: str | None = None
+    archived_at: str | None = None
 
     @property
     def state_id(self) -> str | None:
