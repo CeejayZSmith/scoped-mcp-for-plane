@@ -1,10 +1,7 @@
-"""Tool handlers for the write tools.
+"""Write handlers that pass validated inputs to the service layer.
 
-These are registered alongside the readers but are filtered out for a token
-that does not hold the permission, and refused even if called by name (see
-`GuardedServer.call_tool`). Every business rule — the permission, the project
-allowlist, the state gate — is enforced in the service layer before Plane is
-called.
+Services check tool and field permissions and project scope before contacting
+Plane. Workflow and module checks may require preflight reads before a mutation.
 """
 
 from __future__ import annotations

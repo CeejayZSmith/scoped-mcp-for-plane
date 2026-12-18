@@ -1,10 +1,7 @@
-"""Pagination tests.
+"""Exercise cursor continuation, grouped and bare-array responses, and loop guards.
 
-The specification's own warning is that reading only the first page silently
-truncates results. This suite proves the opposite: every page is followed, and
-the known CE failure modes (a `next_page_results` that never ends, a repeated
-page, a repeated cursor, grouped results) terminate instead of hanging or
-silently dropping data.
+Fixtures cover overlapping pages, repeated pages or cursors, and reaching
+the page cap while Plane still claims there is more data.
 """
 
 from __future__ import annotations
@@ -148,7 +145,7 @@ async def test_invalid_collection_response_has_a_useful_error(payload: object) -
         await collect([payload])
 
 
-# --- the CE failure modes (NOTES.md F5) -------------------------------------
+# --- Plane CE pagination failure modes ----------------------------------------
 
 
 async def test_never_terminating_next_page_results_stops() -> None:

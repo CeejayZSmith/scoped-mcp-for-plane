@@ -2,6 +2,7 @@ name: plane-mcp
 
 services:
   setup:
+    # One-shot offline installer and maintenance commands; see docs/setup.md.
     profiles: [setup]
     build: .
     image: plane-mcp:0.3.0
@@ -29,7 +30,8 @@ services:
       # Path for the config file; everything else non-secret is inside it.
       PLANE_CONFIG_FILE: /app/config.json
     # Missing sources must not turn into empty directories on first run.
-    # Recreate the service after replacing the policy file.
+    # Recreate the service after setup replaces policy or rotates credentials;
+    # startup loads policy and secrets once.
     volumes:
       - type: bind
         source: ./config.json
@@ -43,10 +45,8 @@ services:
         read_only: true
         bind:
           create_host_path: false
-    # read_only is safe here: the image writes nothing at runtime, dependencies
-    # live in /opt/venv, and PYTHONDONTWRITEBYTECODE=1 stops __pycache__ writes.
-    # Verified by running the app under a write-denying filesystem shim
-    # (NOTES.md F6). Only /tmp is writable.
+    # Dependencies are installed at build time and bytecode writes are disabled.
+    # The read-only root filesystem has a writable tmpfs at /tmp.
     read_only: true
     tmpfs:
       - /tmp
@@ -57,6 +57,7 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
     healthcheck:
+      # Liveness only; `python -m app.check` separately probes Plane.
       test:
         - CMD
         - python

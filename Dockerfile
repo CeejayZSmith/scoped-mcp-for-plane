@@ -43,5 +43,5 @@ RUN python -c "import app.entrypoint, app.setup, app.check"
 
 EXPOSE 8000
 
-# One worker on purpose: the SDK keeps authenticated sessions in-process.
+# Keep one worker so session follow-up requests reach the same SDK session manager.
 CMD ["uvicorn", "app.entrypoint:factory", "--factory", "--host", "0.0.0.0", "--port", "8000"]

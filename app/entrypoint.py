@@ -1,8 +1,7 @@
-"""Entrypoint helper so `uvicorn app.entrypoint:factory` works.
+"""Load policy and resolve secrets before constructing the ASGI app.
 
-The app needs `Settings` resolved before construction, which is done here and
-nowhere else, so that a misconfigured config file or a missing secret fails at
-startup rather than on the first request.
+Invalid policy and missing secrets fail startup. Plane connectivity is checked
+separately with `python -m app.check`.
 """
 
 from __future__ import annotations

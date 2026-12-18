@@ -1,16 +1,13 @@
-"""Plane upstream errors.
+"""Plane client and service errors.
 
-`ToolError` is deliberately *not* used here. These errors are raised inside the
-Plane client and translated once, at the tool boundary, into the appropriate
-MCP outcome. Keeping them independent of the SDK lets `app/plane/` be tested
-without MCP.
+The tool boundary translates these SDK-independent errors into MCP tool errors.
 """
 
 from __future__ import annotations
 
 
 class PlaneError(Exception):
-    """Base class for everything the Plane client raises."""
+    """Base class for errors reported by the Plane client and services."""
 
 
 class PlaneConfigError(PlaneError):
@@ -18,20 +15,15 @@ class PlaneConfigError(PlaneError):
 
 
 class ProjectNotAllowed(PlaneConfigError):
-    """The project is outside the caller's allowlist (or does not exist)."""
+    """The project is outside the caller's allowlist."""
 
 
 class StateNotInAllowlist(PlaneConfigError):
-    """The requested state exists, but the token's upstream does not list it.
-
-    Distinct from `StateGroupForbidden` (the old group denylist) and from
-    `StateNotFound`: the state is real, the operator just has not opened it to
-    that upstream. The message names what is allowed so a caller can adapt.
-    """
+    """Plane returned the requested state, but its name is outside the upstream's allowlist."""
 
 
 class StateNotFound(PlaneConfigError):
-    """No state with that id exists on the project."""
+    """The project's state metadata did not include the requested ID."""
 
 
 class NothingToUpdate(PlaneConfigError):
@@ -43,10 +35,10 @@ class ModuleNotApplied(PlaneError):
 
 
 class ModuleNotFound(PlaneError):
-    """No module with that id exists on the project.
+    """The project's module list did not include the requested ID.
 
-    Checked before a create so a mistyped module id cannot leave an orphan work
-    item behind (NOTES.md F10).
+    Check before creating or updating a work item, since filing it in a module
+    requires a separate relation write.
     """
 
 
@@ -63,7 +55,7 @@ class WriteVerificationFailed(PlaneError):
 
 
 class DeleteNotConfirmed(PlaneError):
-    """Plane answered success to a delete, but the item is still readable."""
+    """The item is still readable after a delete attempt."""
 
 
 class WriteNotAllowed(PlaneConfigError):

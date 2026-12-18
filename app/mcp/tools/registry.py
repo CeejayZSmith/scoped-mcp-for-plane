@@ -1,9 +1,7 @@
-"""Tool registration, in one place.
+"""Register the read and write handlers, including archive, restore and delete.
 
-The complete tool surface is defined here so that "what can this server do?"
-has a single answer that a reviewer can read in ten lines. Deletion is
-conspicuously absent: no delete, archive, page, cycle, intake or admin tool is
-registered, imported, or defined anywhere in this package.
+`app.permissions.TOOL_PERMISSIONS` controls discovery and dispatch per token.
+Archive operations also depend on the connected Plane API exposing those routes.
 """
 
 from __future__ import annotations

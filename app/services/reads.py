@@ -1,9 +1,8 @@
 """Read-side service functions.
 
-Each function takes the caller's token and returns plain data. They enforce
-the project allowlist, and they filter *client-side* where Plane cannot: CE
-silently ignores unknown query parameters and rejects `pql`/`filters`, so a
-server-side filter would be a correctness trap (NOTES.md F5).
+The services enforce the caller's project scope. State and label filters are
+applied locally because Plane CE can ignore unknown query parameters, returning
+work items that do not match the requested filters.
 """
 
 from __future__ import annotations
@@ -51,7 +50,11 @@ async def list_states(settings: Settings, token: Token, project_id: str) -> list
 async def _project_states(
     settings: Settings, token: Token, project_id: str, *, deduplicate: bool = True
 ) -> list[StateRef]:
-    """Internal state checks need no permission to expose the state catalogue."""
+    """Fetch state metadata for discovery or write preflight.
+
+    The public list tool requires `state:list`. Write preflight checks project
+    scope and uses the metadata internally without requiring that permission.
+    """
     async with client_for_token(settings, token) as plane:
         rows = await plane.list_states(project_id, deduplicate=deduplicate)
     return [StateRef.model_validate(row) for row in rows]
@@ -149,8 +152,8 @@ async def module_membership(
 ) -> dict[str, list[ModuleRef]]:
     """Work item ID → modules, optionally restricted to the requested items.
 
-    Plane does not return a work item's modules on the issue. Membership lives
-    in each module's own relation, so it is read there (NOTES.md F10).
+    Read the membership from each module's relation endpoint, which supplies
+    the links that the work-item endpoint omits.
     """
     by_item: dict[str, list[ModuleRef]] = {}
     for module in await plane.list_modules(project_id):

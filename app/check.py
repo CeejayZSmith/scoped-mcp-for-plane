@@ -1,4 +1,8 @@
-"""On-demand upstream check, independent of the container liveness probe."""
+"""Probe the Plane projects endpoint once per configured upstream.
+
+This checks connectivity and API key access to that endpoint. The container's
+`/health` liveness probe does not contact Plane.
+"""
 
 import asyncio
 import sys

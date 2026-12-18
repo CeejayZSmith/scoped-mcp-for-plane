@@ -1,8 +1,8 @@
 """Write tool tests.
 
-The critical property is that the guards run *before* Plane is called: a refused
-write must leave no request behind. The upstream is a MockTransport that records
-every request, so "refused" means "Plane never saw it".
+The mock Plane records reads and mutations. Permission and scope checks can
+reject a call locally; state and module preflight can read Plane before refusing
+a mutation. Separate tests cover read-back after a mutation.
 """
 
 from __future__ import annotations
@@ -134,7 +134,9 @@ def wrote(upstream: Upstream) -> list[httpx2.Request]:
 # --- the state gate -----------------------------------------------------------
 
 
-async def test_create_with_a_completed_state_is_refused_before_plane(server: GuardedServer, upstream: Upstream) -> None:
+async def test_create_with_a_state_outside_the_allowlist_sends_no_mutation(
+    server: GuardedServer, upstream: Upstream
+) -> None:
     result = await call(
         server,
         "maintainer",
@@ -189,7 +191,7 @@ async def test_a_refused_state_names_the_allowlist_not_plane(server: GuardedServ
 # --- profiles ------------------------------------------------------------------
 
 
-async def test_an_observer_does_not_see_writers(server: GuardedServer) -> None:
+async def test_an_observer_does_not_see_create_update_or_comment_tools(server: GuardedServer) -> None:
     token = as_grant("observer")
     try:
         async with Client(server) as c:
@@ -301,7 +303,7 @@ async def test_create_comment_happy_path(
     assert result.structured_content == {"id": "comment-1", "comment_html": expected_html, "created_at": None}
 
 
-async def test_all_writers_are_marked_non_read_only(server: GuardedServer) -> None:
+async def test_create_update_and_comment_are_marked_non_read_only(server: GuardedServer) -> None:
     token = as_grant("maintainer")
     try:
         async with Client(server) as c:
@@ -315,8 +317,7 @@ async def test_all_writers_are_marked_non_read_only(server: GuardedServer) -> No
         assert annotations.destructive_hint is (name == "update_work_item")
 
 
-def test_the_whole_surface_is_the_registered_tools() -> None:
-    """Every tool the server has, seen by the one token that holds everything."""
+def test_maintainer_catalogue_matches_the_tool_permission_map() -> None:
     from asyncio import run
 
     from app.mcp.server import TOOL_PERMISSIONS
@@ -349,10 +350,10 @@ async def test_the_delete_tool_is_marked_destructive(server: GuardedServer) -> N
     assert annotations.destructive_hint is True
 
 
-# --- the state actually reaches Plane -------------------------------------------
+# --- state payload and read-back -----------------------------------------------
 #
-# CE v1.5.1 accepts `state`; the service also sends `state_id` for older
-# deployments and uses a separate GET to verify what actually stuck.
+# The payload includes `state` and `state_id` for compatibility. A separate
+# item GET verifies the stored state after the mutation.
 
 
 async def test_update_work_item_sends_the_state_id_to_plane(server: GuardedServer, upstream: Upstream) -> None:
@@ -399,7 +400,7 @@ async def test_update_reports_the_state_plane_actually_set(server: GuardedServer
 async def test_a_move_that_plane_ignores_is_an_error_not_a_success(
     server: GuardedServer, upstream: Upstream, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The response is the ground truth: a different state back means failure."""
+    """A follow-up item GET showing a different state contradicts the update."""
     import json
 
     from app.plane.client import PlaneClient
@@ -436,7 +437,7 @@ async def test_a_move_that_plane_ignores_is_an_error_not_a_success(
 async def test_a_create_whose_state_did_not_stick_is_an_error(
     server: GuardedServer, upstream: Upstream, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The create response can echo the state back; the read-back is the truth."""
+    """A create response can echo the requested state while the item GET contradicts it."""
     from app.plane.client import PlaneClient
 
     original = upstream.handle
@@ -462,10 +463,9 @@ async def test_a_create_whose_state_did_not_stick_is_an_error(
 
 # --- module membership ---------------------------------------------------------
 #
-# Module membership is a relation on the module's own endpoint, not an issue
-# field; Plane ignores a `module_id` in the issue body (NOTES.md F10). The tests
-# below prove the second call is made, that the item is moved rather than left
-# in two modules, and that a write Plane ignored is an error, not a success.
+# Module membership uses a separate relation endpoint. Plane can accept a
+# work-item body containing `module_id` without changing membership. These
+# tests cover relation writes and verification of the final membership.
 
 
 async def test_create_work_item_files_the_item_in_the_module(server: GuardedServer, upstream: Upstream) -> None:
@@ -478,7 +478,7 @@ async def test_create_work_item_files_the_item_in_the_module(server: GuardedServ
     assert result.structured_content is not None
     # The module is on the item the model reads back, by id and name.
     assert result.structured_content["modules"] == [{"id": MODULE, "name": "Q4 Hardening"}]
-    # module_id was never sent in the issue body, only as the relation call.
+    # The create body omits module_id; filing uses the relation endpoint.
     posts = [r for r in upstream.requests if r.method == "POST"]
     issue_post = next(r for r in posts if r.url.path.endswith("/issues/"))
     assert "module_id" not in json.loads(issue_post.content)
@@ -520,11 +520,7 @@ async def test_update_with_only_a_module_is_not_nothing_to_update(server: Guarde
 
 
 async def test_a_state_only_update_still_reports_the_retained_module(server: GuardedServer, upstream: Upstream) -> None:
-    """An update that does not mention the module must not look like it removed it.
-
-    The PATCH response carries no module data; a response that echoes `modules: []`
-    for an item that is in a module is the same silent lie this finding is about.
-    """
+    """A state-only update still returns the work item's retained membership."""
     upstream.membership[ISSUE] = {MODULE}
     result = await call(
         server, "maintainer", "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "state_id": STATE_TODO}
@@ -549,8 +545,7 @@ async def test_a_module_assignment_plane_ignores_is_an_error(server: GuardedServ
 
 
 async def test_module_assignment_needs_its_own_permission(server: GuardedServer, upstream: Upstream) -> None:
-    # `developer` holds work_item:update:module; a hand-built token that only
-    # updates work items must be refused before Plane sees the call.
+    # The base update permission alone does not allow a module assignment.
     from app.config import Token
 
     token = auth._current_token.set(
@@ -572,14 +567,13 @@ async def test_module_assignment_needs_its_own_permission(server: GuardedServer,
 async def test_create_into_an_unknown_module_is_refused_before_creating(
     server: GuardedServer, upstream: Upstream
 ) -> None:
-    """A bad module id must fail before the item exists, leaving no orphan."""
+    """An unknown module fails preflight without sending a create mutation."""
     unknown = "99999999-9999-9999-9999-999999999999"
     result = await call(
         server, "maintainer", "create_work_item", {"project_id": PROJECT, "name": "x", "module_id": unknown}
     )
     assert result.is_error
     assert unknown in (result.content[0].text or "")
-    # Nothing was created: no POST to the issues collection.
     assert wrote(upstream) == []
 
 

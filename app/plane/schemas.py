@@ -3,9 +3,8 @@
 Response models tolerate extra fields from different Plane versions.
 Requests use the same UUID, priority and text constraints as the MCP tools.
 
-Shapes taken from Plane's API reference and its own TypeScript types; see
-NOTES.md F5. `state` and `labels` arrive as nested objects when the list is
-expanded, and as ids otherwise, so both are tolerated.
+Work item state, labels and assignees can be returned as UUIDs or expanded
+objects. See the payload variants in `docs/plane-rest-v1.md`.
 """
 
 from __future__ import annotations
@@ -82,7 +81,7 @@ class MemberRef(PlaneModel):
 
 
 class ModuleRef(PlaneModel):
-    """A module, possibly nested inside a work item."""
+    """A module reference used to summarize work-item membership."""
 
     id: ResponseId
     name: str = ""
@@ -100,9 +99,8 @@ class WorkItem(PlaneModel):
     state: StateRef | str | None = None
     labels: list[LabelRef | str] = Field(default_factory=list)
     assignees: list[MemberRef | str] = Field(default_factory=list)
-    # Module membership is a many-to-many relation, not an issue field. Plane
-    # never returns it on the issue, so this is populated by the read service
-    # from the module-issues relation, not parsed from the issue payload.
+    # Services populate membership from each module's relation endpoint when
+    # returning enriched work items.
     modules: list[ModuleRef] = Field(default_factory=list)
     created_at: str | None = None
     updated_at: str | None = None
@@ -133,17 +131,17 @@ class Comment(PlaneModel):
     comment_stripped: str | None = None
     created_at: str | None = None
     updated_at: str | None = None
-    actor: object = None
     # Plane reports the author as a nested `actor` or as an id.
+    actor: object = None
     created_by: str | None = None
 
 
 def _state_fields(state_id: str | None) -> dict[str, str]:
     """Send both state field spellings in one write.
 
-    CE v1.5.1 applies `state` and ignores a PATCH with only `state_id`.
-    Earlier reports documented both behaviors (NOTES.md F7); services
-    verify the returned state instead of relying on the HTTP status.
+    CE v1.5.1 applies `state` and can accept a PATCH with only `state_id`
+    without changing the state. Keep both spellings for version compatibility
+    and verify the stored state with a separate read.
     """
     if state_id is None:
         return {}
@@ -153,10 +151,8 @@ def _state_fields(state_id: str | None) -> dict[str, str]:
 class CreateWorkItem(BaseModel):
     """Request body for POST .../issues/.
 
-    `module_id` is deliberately absent: module membership is a many-to-many
-    relation set through the module's own endpoint, not an issue field. Plane
-    ignores an unknown `module_id` in the body rather than rejecting it, so
-    sending one here reported success while filing nothing (NOTES.md F10).
+    Module membership is a separate relation written through the module's
+    endpoint. Plane can accept this body while silently ignoring `module_id`.
     """
 
     model_config = ConfigDict(extra="forbid")

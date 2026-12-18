@@ -351,8 +351,8 @@ def test_token_is_frozen() -> None:
 # --- module membership rows ----------------------------------------------------
 #
 # Plane's module-issues list has been seen in two shapes: relation rows that
-# carry the issue under `issue`, and work-item rows whose own `id` is the issue.
-# Reading only the first makes a working write look broken (NOTES.md F10).
+# carry a work item under `issue`, and work-item rows with their own `id`.
+# Verification must recognize both shapes to confirm a stored membership.
 
 
 async def test_module_member_ids_are_read_from_relation_rows() -> None:

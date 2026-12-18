@@ -68,7 +68,8 @@ def _key(value: str) -> str:
 
 
 def _validate(policy: Path, store: Path) -> None:
-    # Match startup without satisfying missing inputs from the operator environment.
+    # Use the startup loader against the candidate policy and on-disk secrets
+    # only, so environment variables cannot mask missing secret references.
     load_settings(policy, environ={}, resolver=SecretResolver({}, secret_dirs=(store,)))
 
 

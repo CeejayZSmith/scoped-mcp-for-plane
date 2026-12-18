@@ -5,19 +5,14 @@ Paginated v1 endpoints return an envelope:
     {"next_cursor": "20:1:0", "next_page_results": true, "results": [...], ...}
 
 Some collections, including CE v1.5.1 project members, return a bare array.
-The specification says "loop while `next_page_results` is true, passing `cursor`
-back". That is necessary but not sufficient. Verified against Plane's issue
-tracker (see NOTES.md, finding F5):
+Grouped envelopes can contain nested groups instead of a flat `results` list.
 
-* `?page=` is ignored on the public v1 API. Only `cursor` advances the list.
-* On some CE versions `next_page_results` never becomes false, even past the
-  last page, so a naive loop re-fetches page one forever.
-* `results` is a list when ungrouped, but a dict of groups (possibly nested)
-  when the response is grouped.
-
-So the loop stops when *any* of these is true: the server says there is no
-next page, the next cursor is absent or unchanged, a page repeats rows we have
-already seen, or a hard page cap is reached. Nothing here trusts a single field.
+For envelopes, send `next_cursor` back as `cursor`; a page number does not
+advance the public API. Some CE versions keep reporting another page or return
+the same rows for different cursors. Stop when there is no next page, the
+cursor is missing or repeats, or deduplication finds a nonempty page with no
+new rows. If the page budget is exhausted, raise rather than return a truncated
+collection as complete.
 """
 
 from __future__ import annotations
@@ -31,7 +26,7 @@ from app.plane.errors import PlaneResponseError
 PER_PAGE_MAX = 100
 PER_PAGE_DEFAULT = 100
 
-# A runaway guard: no legitimate list in this server will exceed this.
+# Bound the number of requests even when every page claims a new cursor.
 DEFAULT_MAX_PAGES = 100
 
 type QueryValue = str | int | float | bool | None

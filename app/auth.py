@@ -1,16 +1,12 @@
 """Bearer authentication, request identity, and session binding.
 
-Three things live here, and they are deliberately separate:
+The middleware authenticates each HTTP request to the MCP mount and sets the
+resolved token in a context variable. The SDK starts the session task in the
+opening request's context, so discovery and tool calls can read that token.
 
-1. `Settings.token_for()` resolves a bearer credential to a `Token`. Constant-
-   time, fail-closed.
-2. A Starlette middleware that *requires* a credential on the MCP endpoint and
-   puts the resolved token in a context variable for the duration of the request.
-3. An opaque principal per credential. The SDK binds that principal to the
-   transport it creates and owns the entire session lifecycle.
-
-The identity context variable survives into tool calls: the SDK copies the
-request context into the session task, which a probe verified (NOTES.md, F3).
+The middleware also passes an opaque, credential-specific principal in the ASGI
+scope. The SDK manages sessions in-process and checks that each request's
+principal matches the one that opened the session.
 """
 
 from __future__ import annotations
@@ -76,7 +72,7 @@ def protect_transport_logs() -> None:
 
 
 class BearerAuthMiddleware:
-    """Require a known bearer token on the MCP endpoint and bind sessions to it.
+    """Require a known bearer and supply the principal for SDK session binding.
 
     Deliberately a raw ASGI middleware rather than `BaseHTTPMiddleware`, so the
     context variable is set directly on the task that receives the request.
@@ -108,8 +104,8 @@ class BearerAuthMiddleware:
             await Response(status_code=400)(scope, receive, send)
             return
 
-        # The SDK compares client_id, not token contents. Names, grants and
-        # upstreams need not uniquely identify the presenting credential.
+        # In this wiring, client_id identifies the credential to the SDK.
+        # Names, grants and upstreams can be shared by distinct credentials.
         principal = hmac.digest(self._identity_key, bearer.encode(), "sha256").hex()
         user = AuthenticatedUser(AccessToken(token="", client_id=principal, scopes=sorted(token.effective_permissions)))
         reset = _current_token.set(token)

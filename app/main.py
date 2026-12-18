@@ -8,10 +8,10 @@ Layering, outermost first:
            └─ Mount("/")             the SDK's Streamable HTTP app at /mcp
                 └─ transport_security  Host allowlist (421 on mismatch)
 
-The Host allowlist lives *inside* our middleware, not outside it, so a request
-with an unexpected Host is rejected with the SDK's 421 before any tool is
-considered — but only after the token has been checked. That ordering means an
-attacker cannot learn the allowlist by probing Host values without a token.
+Bearer authentication runs before the SDK's session and transport checks.
+Once a request reaches the transport, an unexpected Host is rejected with
+HTTP 421 before any tool runs. Unauthenticated requests cannot probe the Host
+allowlist.
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ from app.mcp.tools.registry import register_tools
 
 
 def transport_security(settings: Settings) -> TransportSecuritySettings:
-    """Allow the configured MCP client hosts, including the Compose service."""
+    """Use the configured Host allowlist for MCP requests."""
     return TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
         allowed_hosts=list(settings.plane_mcp_allowed_hosts),
@@ -43,7 +43,7 @@ def transport_security(settings: Settings) -> TransportSecuritySettings:
 
 
 async def health(request: Request) -> Response:
-    """Unauthenticated liveness probe. Deliberately reveals nothing."""
+    """Unauthenticated liveness probe; use `python -m app.check` to probe Plane."""
     return JSONResponse({"status": "ok"})
 
 
@@ -64,8 +64,8 @@ def create_app(settings: Settings, *, session_idle_timeout: float = 1800) -> Sta
 
     @asynccontextmanager
     async def lifespan(_: Starlette) -> AsyncIterator[None]:
-        # A mounted sub-app's lifespan never runs, so the host app must start
-        # the session manager (NOTES.md F1).
+        # Starlette runs the outer application's lifespan, so start the mounted
+        # SDK app's session manager here.
         async with mcp.session_manager.run():
             yield
 

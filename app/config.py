@@ -341,7 +341,7 @@ class Settings(_ResolvedModel):
         return f"/api/v1/workspaces/{self.plane_workspace_slug}"
 
     def upstream_for(self, token: Token) -> Upstream:
-        """The upstream a token acts as. Resolved once, at startup."""
+        """Select the token's upstream from the settings loaded at startup."""
         return self.upstreams[token.upstream or "default"]
 
     def projects_for(self, token: Token) -> frozenset[str]:

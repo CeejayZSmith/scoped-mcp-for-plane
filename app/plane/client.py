@@ -107,7 +107,7 @@ def _status_error(status_code: int, *, read_only: bool) -> PlaneUpstreamError:
 
 
 class PlaneClient:
-    """One client per request, bound to a single token's Plane key."""
+    """A context-managed HTTP client bound to one Plane key."""
 
     def __init__(
         self,
@@ -347,7 +347,7 @@ class PlaneClient:
     async def _iter_module_members(
         self, project_id: str, module_id: str
     ) -> AsyncIterator[tuple[str, dict[str, object]]]:
-        """Deduplicate issue IDs even when distinct relation IDs refer to the same issue."""
+        """Deduplicate work item IDs even when relation IDs differ."""
         path = MODULE_ISSUES.format(project_id=project_id, module_id=module_id)
         seen: set[str] = set()
         async for page in iter_pages(self._fetcher(path)):
@@ -386,22 +386,17 @@ class PlaneClient:
         return ids
 
     async def add_work_item_to_module(self, project_id: str, module_id: str, issue_id: str) -> None:
-        """Create the module↔issue relation. Membership is not an issue field."""
+        """Add a work item to a module through the membership relation."""
         path = MODULE_ISSUES.format(project_id=project_id, module_id=module_id)
         await self._request("POST", path, allow_empty=True, json={"issues": [issue_id]})
 
     async def remove_work_item_from_module(self, project_id: str, module_id: str, issue_id: str) -> None:
-        """Delete the module↔issue relation. The work item itself is untouched."""
+        """Remove a module membership without deleting the work item."""
         path = MODULE_ISSUE.format(project_id=project_id, module_id=module_id, issue_id=issue_id)
         await self._request("DELETE", path, allow_empty=True)
 
     async def delete_work_item(self, project_id: str, issue_id: str) -> None:
-        """Delete a work item.
-
-        CE answers 204 and a later read answers 404. The caller re-reads to
-        confirm the item is gone rather than trusting the status alone
-        (NOTES.md, F8).
-        """
+        """Send the DELETE; the service checks the outcome with a separate GET."""
         await self._request("DELETE", WORK_ITEM.format(project_id=project_id, issue_id=issue_id), allow_empty=True)
 
 

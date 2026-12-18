@@ -1,8 +1,7 @@
 """The exact body sent to Plane for the fields this server can set.
 
-A rename in one direction or the other is a silent no-op on some Plane
-deployments (NOTES.md F7), so the wire shape is pinned here: the caller's
-`state_id` goes out as both spellings Plane is known to read.
+The caller's `state_id` is serialized under both spellings for Plane
+compatibility. CE v1.5.1 can silently ignore a PATCH containing only `state_id`.
 """
 
 from __future__ import annotations
@@ -39,13 +38,8 @@ def test_a_blank_state_is_refused_rather_than_sent() -> None:
         CreateWorkItem(name="x", state_id="")
 
 
-def test_module_id_is_never_part_of_the_issue_body() -> None:
-    """Membership is a relation, not an issue field (NOTES.md F10).
-
-    Sending `module_id` here is what produced the original silent no-op: Plane
-    ignores an unknown key and answers success. It is not a field of the body at
-    all, so it cannot be sent by accident.
-    """
+def test_work_item_payloads_reject_module_id() -> None:
+    """Membership uses a separate relation request; Plane can ignore `module_id` in the body."""
     with pytest.raises(ValueError):
         CreateWorkItem(name="x", module_id=STATE)  # type: ignore[call-arg]
     with pytest.raises(ValueError):

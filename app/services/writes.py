@@ -1,13 +1,8 @@
 """Write-side service functions.
 
-Six mutations exist: create a work item, update one, comment on one, archive and
-restore one, and delete one. The write path is where the security model earns
-its keep:
-
-* the token must hold the write permission the service needs;
-* the project must be on the caller's allowlist (or the token wildcards it);
-* a state may only be set if its name is in the upstream's `states` allowlist,
-  and the name is read from Plane rather than trusted from the caller.
+Check tool and field permissions and project scope before upstream requests.
+When a target state is supplied, preflight reads its name and group from
+Plane to enforce the upstream's state allowlist and the completion permission.
 """
 
 from __future__ import annotations
@@ -64,12 +59,12 @@ async def create_work_item(
     settings.check_tool(token, "create_work_item", project_id)
     _check_fields(token, body, module_id)
     if body.state_id is not None:
-        # Raises StateNotInAllowlist / StateNotFound before anything is sent.
+        # Read state metadata and apply policy before sending the create.
         await reads.require_settable_state(settings, token, project_id, body.state_id)
     async with client_for_token(settings, token) as plane:
         if module_id is not None:
-            # Prove the module exists *before* creating, so a typo cannot leave
-            # an orphan work item behind (NOTES.md F10).
+            # Check the module before creating the work item: a separate
+            # membership write cannot succeed against a mistyped module ID.
             await _require_module_exists(plane, project_id, module_id)
         item = await plane.create_work_item(project_id, body.payload())
         context = f"Work item {item.id} was created."
@@ -179,7 +174,7 @@ def _confirm_fields(item: WorkItem, body: CreateWorkItem | UpdateWorkItem, conte
 
 
 async def _require_module_exists(plane: PlaneClient, project_id: str, module_id: str) -> None:
-    """Refuse a module id the project does not have, before any write."""
+    """Check the target module belongs to the project before any mutation."""
     for module in await plane.list_modules(project_id):
         if module.id == module_id:
             return
@@ -289,12 +284,10 @@ async def restore_archived_work_item(settings: Settings, token: Token, project_i
 
 
 async def delete_work_item(settings: Settings, token: Token, project_id: str, issue_id: str) -> None:
-    """Delete a work item, and prove that it is gone.
+    """Delete a work item and require a 404 from the follow-up item read.
 
-    Plane answers 204 for a delete it accepted. A deleted item is then absent
-    from every read, so a follow-up read that still returns the item means the
-    delete did not take — the same "never report a success that happened"
-    rule the state write follows (NOTES.md F7, F8).
+    The read verifies deletion after an acknowledgement or an ambiguous
+    response to DELETE. If the item is still readable, report an error.
     """
     settings.check_tool(token, "delete_work_item", project_id)
     async with client_for_token(settings, token) as plane:

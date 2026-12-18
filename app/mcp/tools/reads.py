@@ -1,9 +1,7 @@
-"""Tool handlers for the nine read tools.
+"""Read handlers that shape service results for MCP clients.
 
-Handlers parse arguments and call one service function. They do not contain
-business rules: the project allowlist and the state gate live in `Settings` and
-the service layer. Errors the model can act on are raised as `ToolError`, so the
-model reads the message and can retry with better arguments.
+Services enforce project scope. The shared tool boundary translates service
+errors and sanitizes validation errors from Plane's read payloads.
 """
 
 from __future__ import annotations

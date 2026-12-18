@@ -2,8 +2,8 @@
 
 Two properties matter here beyond the permission gate:
 
-* a delete is only reported as successful if the item is genuinely gone, so the
-  upstream stubs the 404 that follows a real delete (NOTES.md F8);
+* a delete is reported as successful after the follow-up item GET returns 404;
+  a 204 from DELETE alone is insufficient;
 * archive attempts use one route. The success stubs cover deployments exposing
   the route; CE v1.5.1 instead returns 404.
 """

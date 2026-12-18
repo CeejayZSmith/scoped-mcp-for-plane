@@ -155,7 +155,7 @@ async def test_a_hidden_tool_cannot_be_called_by_name() -> None:
         auth._current_token.reset(reset)
 
 
-async def test_a_tool_outside_the_registry_is_never_callable() -> None:
+async def test_a_registered_tool_missing_from_the_permission_map_is_never_callable() -> None:
     server = GuardedServer("plane-mcp", settings=app_settings())
 
     @server.tool(annotations=ToolAnnotations(title="Unknown", read_only_hint=True))

@@ -1,1 +1,1 @@
-"""Tool modules, one per Plane resource."""
+"""MCP tool registration and handlers, grouped by read and write operations."""
