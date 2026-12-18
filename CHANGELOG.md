@@ -39,6 +39,14 @@ the withdrawn environment variables.
 - The role script assumes a custom workflow (Ready for Review, In Test, Agent
   Verified); stock states differ (NOTES.md F11).
 
+### Fixed
+
+- **`setup.sh` / `setup-roles.sh` left `config.json` at mode 600**, inherited
+  from the script's `umask 077`. The container runs as uid 10001 and bind-mounts
+  that file, so startup failed with `PermissionError: /app/config.json`. The
+  scripts now `chmod 644 config.json` after writing it; it holds no secrets, and
+  only `.secrets/` stays `600`.
+
 ## 2026-12-10 — fix: `module_id` was silently ignored, and no read exposed modules
 
 Reported against the deployed server: `create_work_item` / `update_work_item`
