@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import httpx2
 import pytest
-from conftest import ISSUE, OWUI_TOKEN, PROJECT, settings, token_entry, upstream
+from conftest import AGENT_TOKEN, ISSUE, OWUI_TOKEN, PROJECT, MockPlane, settings, token_entry, upstream
 from mcp import Client
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import TextContent, ToolAnnotations
@@ -26,8 +26,6 @@ from app.config import Settings, Token
 from app.main import build_mcp_app, create_app
 from app.mcp.server import GuardedServer, current_user
 from app.plane.client import PlaneClient
-
-AGENT_TOKEN = "tok_agent_" + "b" * 40
 
 
 def app_settings() -> Settings:
@@ -231,7 +229,11 @@ def test_wire_tool_catalogue_describes_actual_inputs_and_effects(client: TestCli
 # --- session binding over the wire ----------------------------------------------
 
 
-def test_session_ownership_and_termination(client: TestClient, caplog: pytest.LogCaptureFixture) -> None:
+def test_session_ownership_and_termination(
+    client: TestClient, caplog: pytest.LogCaptureFixture, mock_plane: MockPlane
+) -> None:
+    seen: list[httpx2.Request] = []
+    mock_plane(lambda _: httpx2.Response(403), seen)
     caplog.set_level(logging.INFO)
     session_id, rw_headers = initialize(client, OWUI_TOKEN)
     stolen = {**rw_headers, "authorization": f"Bearer {AGENT_TOKEN}"}
@@ -246,6 +248,7 @@ def test_session_ownership_and_termination(client: TestClient, caplog: pytest.Lo
         assert client.post("/mcp", headers=headers, json=message).status_code == 404
     assert session_id not in caplog.text
     assert OWUI_TOKEN not in caplog.text and AGENT_TOKEN not in caplog.text
+    assert seen == []  # DELETE /mcp terminates a session without contacting Plane.
 
 
 def test_concurrent_clients_keep_their_scope(client: TestClient) -> None:

@@ -13,11 +13,16 @@ into. Config files and secret references are exercised in `test_config.py`.
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable, Iterable
 from typing import Any
 
+import httpx2
 import pytest
 
 from app.config import Settings, Token, Upstream
+from app.mcp.server import GuardedServer
+from app.mcp.tools.registry import register_tools
+from app.plane.client import PlaneClient
 
 PROJECT = "11111111-1111-4111-8111-111111111111"
 OTHER_PROJECT = "aaaaaaaa-0000-0000-0000-000000000000"
@@ -82,3 +87,48 @@ def build_settings(
 
 def settings(**overrides: Any) -> Settings:
     return build_settings(**overrides)
+
+
+def registered_server(config: Settings) -> GuardedServer:
+    server = GuardedServer("plane-mcp", settings=config)
+    register_tools(server, config)
+    return server
+
+
+@pytest.fixture
+def server() -> GuardedServer:
+    return registered_server(settings())
+
+
+PlaneHandler = Callable[[httpx2.Request], httpx2.Response | Awaitable[httpx2.Response]]
+MockPlane = Callable[[PlaneHandler, list[httpx2.Request]], None]
+
+
+@pytest.fixture
+def mock_plane(monkeypatch: pytest.MonkeyPatch) -> MockPlane:
+    def install(handler: PlaneHandler, requests: list[httpx2.Request]) -> None:
+        async def record(request: httpx2.Request) -> httpx2.Response:
+            requests.append(request)
+            response = handler(request)
+            return response if isinstance(response, httpx2.Response) else await response
+
+        def factory(settings: Settings, *, api_key: str) -> PlaneClient:
+            return PlaneClient(settings, api_key=api_key, transport=httpx2.MockTransport(record))
+
+        monkeypatch.setattr("app.services.upstream.PlaneClient", factory)
+
+    return install
+
+
+def request_trace(requests: Iterable[httpx2.Request]) -> list[tuple[str, str]]:
+    return [(request.method, request.url.path) for request in requests]
+
+
+def mutations(requests: Iterable[httpx2.Request]) -> list[tuple[str, str]]:
+    return request_trace(request for request in requests if request.method not in {"GET", "HEAD", "OPTIONS"})
+
+
+PROJECTS_PATH = "/api/v1/workspaces/demo/projects/"
+PROJECT_PATH = f"{PROJECTS_PATH}{PROJECT}/"
+ISSUES_PATH = f"{PROJECT_PATH}issues/"
+ITEM_PATH = f"{ISSUES_PATH}{ISSUE}/"

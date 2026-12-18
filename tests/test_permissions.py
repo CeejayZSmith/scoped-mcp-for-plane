@@ -7,19 +7,34 @@ an item when either gate fails.
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx2
 import pytest
-from conftest import ISSUE, MEMBER, MODULE, OTHER_PROJECT, PROJECT, STATE_DONE, STATE_TODO, settings, upstream
-from mcp import Client
+from conftest import (
+    ISSUE,
+    ISSUES_PATH,
+    ITEM_PATH,
+    MEMBER,
+    MODULE,
+    OTHER_PROJECT,
+    PROJECT,
+    STATE_DONE,
+    STATE_TODO,
+    MockPlane,
+    mutations,
+    registered_server,
+    settings,
+    upstream,
+)
+from mcp_http import sdk_call as call_as
+from mcp_http import sdk_tools
 
-from app import auth
 from app.config import GRANTS, Settings, Token
-from app.mcp.server import TOOL_PERMISSIONS, GuardedServer
-from app.mcp.tools.registry import register_tools
-from app.plane.errors import PermissionDenied
+from app.mcp.server import GuardedServer
+from app.plane.errors import PermissionDenied, ProjectNotAllowed
+from app.plane.schemas import WorkItem
 from app.services import reads, writes
 
 
@@ -29,6 +44,7 @@ class Recorder:
     def __init__(self) -> None:
         self.requests: list[httpx2.Request] = []
         self.item: dict[str, Any] = {"id": ISSUE, "name": "x"}
+        self.deleted = False
         self.states: list[dict[str, Any]] = [
             {"id": STATE_TODO, "name": "Todo", "group": "unstarted"},
             {"id": STATE_DONE, "name": "Done", "group": "completed"},
@@ -36,7 +52,6 @@ class Recorder:
         self.next_states: list[dict[str, Any]] | None = None
 
     async def handle(self, request: httpx2.Request) -> httpx2.Response:
-        self.requests.append(request)
         path = request.url.path
         if path.endswith("/states/"):
             if self.next_states is not None:
@@ -46,8 +61,14 @@ class Recorder:
                     200, json={"results": self.states, "next_cursor": "100:1:0", "next_page_results": True}
                 )
             return httpx2.Response(200, json={"results": self.states})
-        if request.method == "DELETE":
+        if path == f"{ITEM_PATH}archive/" and request.method in {"DELETE", "POST"}:
+            self.item["archived_at"] = "2026-12-10" if request.method == "POST" else None
             return httpx2.Response(204)
+        if path == ITEM_PATH and request.method == "DELETE":
+            self.deleted = True
+            return httpx2.Response(204)
+        if path == ITEM_PATH and self.deleted:
+            return httpx2.Response(404)
         if path.endswith("/archived-issues/") or path.endswith("/members/"):
             return httpx2.Response(200, json={"results": [], "next_page_results": False})
         if request.method in ("POST", "PATCH"):
@@ -64,30 +85,19 @@ class Recorder:
             return httpx2.Response(200, json=self.item)
         return httpx2.Response(200, json={"results": [], "next_page_results": False})
 
-    def transport(self) -> httpx2.MockTransport:
-        return httpx2.MockTransport(self.handle)
-
 
 @pytest.fixture
-def plane(monkeypatch: pytest.MonkeyPatch) -> Recorder:
+def plane(mock_plane: MockPlane) -> Recorder:
     recorder = Recorder()
-
-    def factory(settings: Settings, *, api_key: str, transport: Any = None) -> Any:
-        from app.plane.client import PlaneClient
-
-        return PlaneClient(settings, api_key=api_key, transport=recorder.transport())
-
-    monkeypatch.setattr("app.services.upstream.PlaneClient", factory)
+    mock_plane(recorder.handle, recorder.requests)
     return recorder
 
 
 @pytest.fixture
-async def server() -> AsyncIterator[GuardedServer]:
+def server() -> GuardedServer:
     # The default upstream only allows the open states; the `review` upstream
     # allows any, which is how an operator opens completion to a specific token.
-    s = GuardedServer("plane-mcp", settings=reviewable_settings())
-    register_tools(s, reviewable_settings())
-    yield s
+    return registered_server(reviewable_settings())
 
 
 def reviewable_settings() -> Settings:
@@ -106,21 +116,7 @@ def token(**fields: Any) -> Token:
 
 
 async def names_for(server: GuardedServer, who: Token) -> set[str]:
-    reset = auth._current_token.set(who)
-    try:
-        async with Client(server) as c:
-            return {tool.name for tool in (await c.list_tools()).tools}
-    finally:
-        auth._current_token.reset(reset)
-
-
-async def call_as(server: GuardedServer, who: Token, name: str, args: dict[str, Any]) -> Any:
-    reset = auth._current_token.set(who)
-    try:
-        async with Client(server) as c:
-            return await c.call_tool(name, args)
-    finally:
-        auth._current_token.reset(reset)
+    return set(await sdk_tools(server, who))
 
 
 # Independent expectations: changing the production mappings must not change
@@ -143,6 +139,31 @@ WRITES = {
     "restore_archived_work_item": {"issue_id": ISSUE},
     "delete_work_item": {"issue_id": ISSUE},
 }
+TOOL_RIGHTS = {
+    "list_projects": "project:list",
+    "list_modules": "module:list",
+    "list_states": "state:list",
+    "list_labels": "label:list",
+    "list_members": "member:list",
+    "list_work_items": "work_item:list",
+    "list_archived_work_items": "archived:list",
+    "get_work_item": "work_item:get",
+    "list_comments": "comment:list",
+    "create_comment": "comment:create",
+    "create_work_item": "work_item:create",
+    "update_work_item": "work_item:update",
+    "archive_work_item": "work_item:archive",
+    "restore_archived_work_item": "work_item:restore",
+    "delete_work_item": "work_item:delete",
+}
+TOOL_MUTATIONS = {
+    "create_comment": ("POST", f"{ITEM_PATH}comments/"),
+    "create_work_item": ("POST", ISSUES_PATH),
+    "update_work_item": ("PATCH", ITEM_PATH),
+    "archive_work_item": ("POST", f"{ITEM_PATH}archive/"),
+    "restore_archived_work_item": ("DELETE", f"{ITEM_PATH}archive/"),
+    "delete_work_item": ("DELETE", ITEM_PATH),
+}
 GRANT_WRITES = {
     "observer": set(),
     "commenter": {"create_comment"},
@@ -151,6 +172,19 @@ GRANT_WRITES = {
     "reviewer": {"create_comment", "update_work_item", "archive_work_item"},
     "maintainer": set(WRITES),
 }
+
+
+@pytest.mark.parametrize(("tool", "permission"), TOOL_RIGHTS.items())
+async def test_every_tool_uses_only_its_expected_upstream_mutation(
+    server: GuardedServer, plane: Recorder, tool: str, permission: str
+) -> None:
+    who = token(permissions=[permission])
+    assert await names_for(server, who) == {tool}
+    arguments = {} if tool == "list_projects" else {"project_id": PROJECT, **(PROJECT_READS | WRITES)[tool]}
+    result = await call_as(server, who, tool, arguments)
+    assert not result.is_error, result.content
+    expected = [TOOL_MUTATIONS[tool]] if tool in TOOL_MUTATIONS else []
+    assert mutations(plane.requests) == expected
 
 
 @pytest.mark.parametrize(("grant", "allowed"), GRANT_WRITES.items())
@@ -223,53 +257,34 @@ async def test_normalized_ids_and_empty_collections_reach_plane(server: GuardedS
     assert json.loads(patch.content) == {"labels": [], "assignees": [], "priority": "none"}
 
 
-@pytest.mark.parametrize(
-    ("permission", "tool"),
-    [("work_item:archive", "archive_work_item"), ("work_item:restore", "restore_archived_work_item")],
-)
-async def test_custom_archive_and_restore_are_independent(server: GuardedServer, permission: str, tool: str) -> None:
-    assert await names_for(server, token(permissions=[permission])) == {tool}
-
-
-async def test_a_single_permission_lists_a_single_tool(server: GuardedServer) -> None:
-    lister = token(permissions=["work_item:list"])
-    assert await names_for(server, lister) == {"list_work_items"}
-
-
 async def test_an_unauthenticated_request_sees_nothing(server: GuardedServer) -> None:
     assert await server.list_tools() == []
 
 
-async def test_a_refused_tool_is_never_sent_to_plane(server: GuardedServer, plane: Recorder) -> None:
-    observer = token(grant="observer")
-    result = await call_as(server, observer, "create_work_item", {"project_id": PROJECT, "name": "x"})
-    assert result.is_error
-    assert "not available" in (result.content[0].text or "")
-    assert plane.requests == []
-
-
-async def test_a_refused_delete_is_never_sent_to_plane(server: GuardedServer, plane: Recorder) -> None:
-    developer = token(grant="developer")
-    result = await call_as(server, developer, "delete_work_item", {"project_id": PROJECT, "issue_id": ISSUE})
-    assert result.is_error
-    assert "not available" in (result.content[0].text or "")
-    assert plane.requests == []
-
-
-async def test_the_service_layer_also_checks_the_permission(server: GuardedServer, plane: Recorder) -> None:
+@pytest.mark.parametrize(
+    ("operation", "permission"),
+    [
+        (writes.archive_work_item, "work_item:archive"),
+        (writes.restore_archived_work_item, "work_item:restore"),
+        (writes.delete_work_item, "work_item:delete"),
+    ],
+)
+async def test_destructive_services_enforce_permission_before_requesting_plane(
+    plane: Recorder, operation: Callable[[Settings, Token, str, str], Awaitable[WorkItem | None]], permission: str
+) -> None:
     """Even if dispatch were bypassed, the service refuses before Plane is called."""
     developer = token(grant="developer")
-    with pytest.raises(PermissionDenied, match="work_item:delete"):
-        await writes.delete_work_item(settings(), developer, PROJECT, ISSUE)
+    with pytest.raises(PermissionDenied, match=permission):
+        await operation(settings(), developer, PROJECT, ISSUE)
+    with pytest.raises(ProjectNotAllowed, match="allowlist"):
+        await operation(settings(), token(permissions=[permission]), OTHER_PROJECT, ISSUE)
+    assert plane.requests == []
+
+
+async def test_member_service_also_checks_permission(plane: Recorder) -> None:
     with pytest.raises(PermissionDenied, match="member:list"):
         await reads.list_members(settings(), token(permissions=["project:list"]), PROJECT)
     assert plane.requests == []
-
-
-def test_every_registered_tool_has_exactly_one_permission() -> None:
-    known = {permission for permissions in GRANTS.values() for permission in permissions}
-    for name, permission in TOOL_PERMISSIONS.items():
-        assert permission in known, f"{name} needs an unknown permission {permission}"
 
 
 # --- field-level update grants --------------------------------------------------

@@ -123,7 +123,7 @@ def test_a_token_without_a_default_upstream_is_refused() -> None:
     del data["tokens"]["open-webui"]["upstream"]
     from app.config import ConfigFile
 
-    with pytest.raises(ValueError, match="named 'default'"):
+    with pytest.raises(ValidationError, match="named 'default'"):
         ConfigFile.model_validate(data)
 
 

@@ -74,6 +74,21 @@ def test_scripted_roles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
             assert not upstream.allows_state("Done")
 
 
+def test_basic_rerun_cannot_replace_an_existing_roles_installation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    keys = {"coder": "synthetic-coder-key", "reviewer": "synthetic-reviewer-key", "pm": "synthetic-pm-key"}
+    assert scripted(tmp_path, monkeypatch, "--roles", keys=keys) == 0
+    before = snapshot(tmp_path)
+    existing = loaded(tmp_path)
+    assert scripted(tmp_path, monkeypatch, grant="maintainer") == 1
+    assert snapshot(tmp_path) == before
+    assert loaded(tmp_path).tokens == existing.tokens
+    output = capsys.readouterr()
+    for secret in (*keys.values(), *existing.tokens, KEY):
+        assert secret not in output.out + output.err + (tmp_path / "config.json").read_text()
+
+
 def test_project_wildcard_requires_explicit_opt_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert scripted(tmp_path, monkeypatch, project="*") == 1
     assert scripted(tmp_path, monkeypatch, "--all-projects") == 1

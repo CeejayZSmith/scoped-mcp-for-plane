@@ -234,7 +234,7 @@ async def test_retry_budget_is_respected(monkeypatch: pytest.MonkeyPatch) -> Non
 
     monkeypatch.setattr("app.plane.client.asyncio.sleep", no_sleep)
     plane, recorder = client(lambda i, req: json_response(502, {"detail": "bad gateway"}))
-    with pytest.raises(PlaneUpstreamError):
+    with pytest.raises(PlaneUpstreamError, match="Plane returned 502: upstream failure"):
         await plane.list_projects()
     await plane.aclose()
     # initial attempt + request_retries (2)

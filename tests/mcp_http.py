@@ -1,9 +1,37 @@
 """Drive the checkout's ASGI application using MCP Streamable HTTP."""
 
 import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
+from mcp import Client
+from mcp.types import CallToolResult, Tool
 from starlette.testclient import TestClient
+
+from app import auth
+from app.config import Token
+from app.mcp.server import GuardedServer
+
+
+@asynccontextmanager
+async def sdk_client(server: GuardedServer, token: Token) -> AsyncIterator[Client]:
+    reset = auth._current_token.set(token)
+    try:
+        async with Client(server) as client:
+            yield client
+    finally:
+        auth._current_token.reset(reset)
+
+
+async def sdk_tools(server: GuardedServer, token: Token) -> dict[str, Tool]:
+    async with sdk_client(server, token) as client:
+        return {tool.name: tool for tool in (await client.list_tools()).tools}
+
+
+async def sdk_call(server: GuardedServer, token: Token, name: str, args: dict[str, Any]) -> CallToolResult:
+    async with sdk_client(server, token) as client:
+        return await client.call_tool(name, args)
 
 
 def initialize(client: TestClient, token: str) -> tuple[str, dict[str, str]]:

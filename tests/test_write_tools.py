@@ -8,19 +8,33 @@ a mutation. Separate tests cover read-back after a mutation.
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx2
 import pytest
-from conftest import ISSUE, LABEL_OPS, MEMBER, MODULE, OTHER_PROJECT, PROJECT, STATE_DONE, STATE_TODO, settings
+from conftest import (
+    ISSUE,
+    ISSUES_PATH,
+    ITEM_PATH,
+    LABEL_OPS,
+    MEMBER,
+    MODULE,
+    OTHER_PROJECT,
+    PROJECT,
+    PROJECT_PATH,
+    STATE_DONE,
+    STATE_TODO,
+    MockPlane,
+    mutations,
+    request_trace,
+)
 from mcp import Client
 from mcp.types import TextContent
+from mcp_http import sdk_call, sdk_client
 
 from app import auth
-from app.config import Settings, Token
+from app.config import Token
 from app.mcp.server import GuardedServer
-from app.mcp.tools.registry import register_tools
 
 STATES = [
     {"id": STATE_TODO, "name": "Todo", "group": "unstarted"},
@@ -46,7 +60,6 @@ class Upstream:
         self.module_write_sticks = True
 
     async def handle(self, request: httpx2.Request) -> httpx2.Response:
-        self.requests.append(request)
         path = request.url.path
         if path.endswith("/states/"):
             return httpx2.Response(200, json={"results": STATES, "next_page_results": False})
@@ -90,28 +103,12 @@ class Upstream:
             return httpx2.Response(204)
         return httpx2.Response(405)
 
-    def transport(self) -> httpx2.MockTransport:
-        return httpx2.MockTransport(self.handle)
-
 
 @pytest.fixture
-def upstream(monkeypatch: pytest.MonkeyPatch) -> Upstream:
+def upstream(mock_plane: MockPlane) -> Upstream:
     up = Upstream()
-
-    def client_factory(settings: Settings, *, api_key: str, transport: Any = None) -> Any:
-        from app.plane.client import PlaneClient
-
-        return PlaneClient(settings, api_key=api_key, transport=up.transport())
-
-    monkeypatch.setattr("app.services.upstream.PlaneClient", client_factory)
+    mock_plane(lambda request: up.handle(request), up.requests)
     return up
-
-
-@pytest.fixture
-async def server() -> AsyncIterator[GuardedServer]:
-    s = GuardedServer("plane-mcp", settings=settings())
-    register_tools(s, settings())
-    yield s
 
 
 def as_grant(grant: str = "maintainer") -> Any:
@@ -119,12 +116,8 @@ def as_grant(grant: str = "maintainer") -> Any:
 
 
 async def call(server: GuardedServer, grant: str, name: str, args: dict[str, Any]) -> Any:
-    token = as_grant(grant)
-    try:
-        async with Client(server) as c:
-            return await c.call_tool(name, args)
-    finally:
-        auth._current_token.reset(token)
+    token = Token.model_validate({"name": "test", "grant": grant, "projects": [PROJECT]})
+    return await sdk_call(server, token, name, args)
 
 
 def wrote(upstream: Upstream) -> list[httpx2.Request]:
@@ -253,14 +246,10 @@ async def test_field_grants_work_with_only_one_base_operation(
     import json
 
     who = Token.model_validate({"name": "limited", "permissions": [base, right], "projects": [PROJECT]})
-    reset = auth._current_token.set(who)
-    try:
-        async with Client(server) as client:
-            assert [t.name for t in (await client.list_tools()).tools] == [tool]
-            args = {"name": "created"} if tool == "create_work_item" else {"issue_id": ISSUE}
-            result = await client.call_tool(tool, {"project_id": PROJECT, **args, field: value})
-    finally:
-        auth._current_token.reset(reset)
+    async with sdk_client(server, who) as client:
+        assert [t.name for t in (await client.list_tools()).tools] == [tool]
+        args = {"name": "created"} if tool == "create_work_item" else {"issue_id": ISSUE}
+        result = await client.call_tool(tool, {"project_id": PROJECT, **args, field: value})
     assert not result.is_error, result.content
     if key is None:
         assert upstream.membership[ISSUE] == {MODULE}
@@ -317,39 +306,6 @@ async def test_create_update_and_comment_are_marked_non_read_only(server: Guarde
         assert annotations.destructive_hint is (name == "update_work_item")
 
 
-def test_maintainer_catalogue_matches_the_tool_permission_map() -> None:
-    from asyncio import run
-
-    from app.mcp.server import TOOL_PERMISSIONS
-
-    s = GuardedServer("plane-mcp", settings=settings())
-    register_tools(s, settings())
-    token = as_grant("maintainer")
-    try:
-
-        async def _names() -> set[str]:
-            async with Client(s) as c:
-                return {tool.name for tool in (await c.list_tools()).tools}
-
-        names = run(_names())
-    finally:
-        auth._current_token.reset(token)
-    assert names == set(TOOL_PERMISSIONS)
-
-
-async def test_the_delete_tool_is_marked_destructive(server: GuardedServer) -> None:
-    token = as_grant("maintainer")
-    try:
-        async with Client(server) as c:
-            tools = {tool.name: tool for tool in (await c.list_tools()).tools}
-    finally:
-        auth._current_token.reset(token)
-    annotations = tools["delete_work_item"].annotations
-    assert annotations is not None
-    assert annotations.read_only_hint is False
-    assert annotations.destructive_hint is True
-
-
 # --- state payload and read-back -----------------------------------------------
 #
 # The payload includes `state` and `state_id` for compatibility. A separate
@@ -401,10 +357,6 @@ async def test_a_move_that_plane_ignores_is_an_error_not_a_success(
     server: GuardedServer, upstream: Upstream, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A follow-up item GET showing a different state contradicts the update."""
-    import json
-
-    from app.plane.client import PlaneClient
-
     # We do ask for Todo, but this Plane lands the item on Done regardless.
     done = {"id": ISSUE, "name": "updated", "state": {"id": STATE_DONE, "name": "Done", "group": "completed"}}
     original = upstream.handle
@@ -421,10 +373,7 @@ async def test_a_move_that_plane_ignores_is_an_error_not_a_success(
             return httpx2.Response(200, json=done)
         return await original(request)
 
-    def factory(settings: Settings, *, api_key: str, transport: Any = None) -> Any:
-        return PlaneClient(settings, api_key=api_key, transport=httpx2.MockTransport(handler))
-
-    monkeypatch.setattr("app.services.upstream.PlaneClient", factory)
+    monkeypatch.setattr(upstream, "handle", handler)
 
     result = await call(
         server, "maintainer", "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "state_id": STATE_TODO}
@@ -438,8 +387,6 @@ async def test_a_create_whose_state_did_not_stick_is_an_error(
     server: GuardedServer, upstream: Upstream, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A create response can echo the requested state while the item GET contradicts it."""
-    from app.plane.client import PlaneClient
-
     original = upstream.handle
 
     async def handler(request: httpx2.Request) -> httpx2.Response:
@@ -449,10 +396,7 @@ async def test_a_create_whose_state_did_not_stick_is_an_error(
             return httpx2.Response(200, json={"id": ISSUE, "name": "x", "state": {"id": STATE_DONE}})
         return await original(request)
 
-    def factory(settings: Settings, *, api_key: str, transport: Any = None) -> Any:
-        return PlaneClient(settings, api_key=api_key, transport=httpx2.MockTransport(handler))
-
-    monkeypatch.setattr("app.services.upstream.PlaneClient", factory)
+    monkeypatch.setattr(upstream, "handle", handler)
 
     result = await call(
         server, "maintainer", "create_work_item", {"project_id": PROJECT, "name": "x", "state_id": STATE_TODO}
@@ -503,13 +447,25 @@ async def test_update_moves_the_item_out_of_its_old_module(server: GuardedServer
     upstream.modules.append({"id": OLD_MODULE, "name": "Next"})
     upstream.membership[ISSUE] = {OLD_MODULE}
     for _ in range(2):
-        result = await call(
-            server, "maintainer", "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "module_id": MODULE}
+        result = await sdk_call(
+            server,
+            Token.model_validate(
+                {
+                    "name": "mover",
+                    "projects": [PROJECT],
+                    "permissions": ["work_item:update", "work_item:update:module"],
+                }
+            ),
+            "update_work_item",
+            {"project_id": PROJECT, "issue_id": ISSUE, "module_id": MODULE},
         )
         assert not result.is_error, result.content
         assert result.structured_content["modules"] == [{"id": MODULE, "name": "Q4 Hardening"}]
     assert upstream.membership[ISSUE] == {MODULE}
-    assert [request.method for request in wrote(upstream)] == ["POST", "DELETE"]
+    assert mutations(upstream.requests) == [
+        ("POST", f"{PROJECT_PATH}modules/{MODULE}/module-issues/"),
+        ("DELETE", f"{PROJECT_PATH}modules/{OLD_MODULE}/module-issues/{ISSUE}/"),
+    ]
 
 
 async def test_update_with_only_a_module_is_not_nothing_to_update(server: GuardedServer, upstream: Upstream) -> None:
@@ -541,27 +497,21 @@ async def test_a_module_assignment_plane_ignores_is_an_error(server: GuardedServ
     assert result.is_error
     assert MODULE in (result.content[0].text or "")
     assert upstream.membership[ISSUE] == {OLD_MODULE}
-    assert [request.method for request in wrote(upstream)] == ["POST"]
+    assert mutations(upstream.requests) == [("POST", f"{PROJECT_PATH}modules/{MODULE}/module-issues/")]
 
 
 async def test_module_assignment_needs_its_own_permission(server: GuardedServer, upstream: Upstream) -> None:
-    # The base update permission alone does not allow a module assignment.
-    from app.config import Token
-
-    token = auth._current_token.set(
-        Token.model_validate({"name": "editor", "permissions": ["work_item:update"], "projects": [PROJECT]})
+    upstream.membership[ISSUE] = {OLD_MODULE}
+    result = await sdk_call(
+        server,
+        Token.model_validate({"name": "editor", "permissions": ["work_item:update"], "projects": [PROJECT]}),
+        "update_work_item",
+        {"project_id": PROJECT, "issue_id": ISSUE, "module_id": MODULE},
     )
-    try:
-        async with Client(server) as c:
-            result = await c.call_tool(
-                "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "module_id": MODULE}
-            )
-    finally:
-        auth._current_token.reset(token)
     assert result.is_error
     assert isinstance(result.content[0], TextContent)
     assert "work_item:update:module" in result.content[0].text
-    assert wrote(upstream) == []
+    assert upstream.requests == []
 
 
 async def test_create_into_an_unknown_module_is_refused_before_creating(
@@ -603,7 +553,6 @@ async def test_partial_move_reports_confirmed_fields_and_both_memberships(
 
     async def handler(request: httpx2.Request) -> httpx2.Response:
         if request.method == "DELETE":
-            upstream.requests.append(request)
             assert upstream.membership[ISSUE] == {MODULE, OLD_MODULE}
             return httpx2.Response(removal_status)
         return await original(request)
@@ -624,8 +573,9 @@ async def test_partial_move_reports_confirmed_fields_and_both_memberships(
     assert [request.method for request in wrote(upstream)] == ["PATCH", "POST", "DELETE"]
 
 
-async def test_duplicate_membership_rows_do_not_cause_duplicate_mutations(
-    server: GuardedServer, upstream: Upstream, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("shape", ["work-item", "relation", "expanded-relation"])
+async def test_late_duplicate_memberships_cause_only_one_relation_removal(
+    server: GuardedServer, upstream: Upstream, monkeypatch: pytest.MonkeyPatch, shape: str
 ) -> None:
     upstream.modules.append({"id": OLD_MODULE, "name": "Old"})
     upstream.membership[ISSUE] = {MODULE, OLD_MODULE}
@@ -633,8 +583,16 @@ async def test_duplicate_membership_rows_do_not_cause_duplicate_mutations(
 
     async def handler(request: httpx2.Request) -> httpx2.Response:
         response = await original(request)
-        if request.method == "GET" and "/module-issues/" in request.url.path:
+        if request.method == "GET" and request.url.path == f"{PROJECT_PATH}modules/{OLD_MODULE}/module-issues/":
             rows = response.json()["results"]
+            if not request.url.params.get("cursor"):
+                return httpx2.Response(
+                    200, json={"results": [{"id": MEMBER}], "next_cursor": "100:1:0", "next_page_results": True}
+                )
+            assert request.url.params["cursor"] == "100:1:0"
+            if rows and shape != "work-item":
+                issue = ISSUE if shape == "relation" else {"id": ISSUE}
+                rows = [{"id": f"relation-{index}", "issue": issue} for index in (1, 2)]
             return httpx2.Response(200, json=rows + rows)
         return response
 
@@ -644,7 +602,29 @@ async def test_duplicate_membership_rows_do_not_cause_duplicate_mutations(
     )
     assert not result.is_error, result.content
     assert result.structured_content["modules"] == [{"id": MODULE, "name": "Q4 Hardening"}]
-    assert [request.method for request in wrote(upstream)] == ["DELETE"]
+    assert mutations(upstream.requests) == [("DELETE", f"{PROJECT_PATH}modules/{OLD_MODULE}/module-issues/{ISSUE}/")]
+
+
+async def test_lost_module_removal_response_is_resolved_by_read_back(
+    server: GuardedServer, upstream: Upstream, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    upstream.modules.append({"id": OLD_MODULE, "name": "Old"})
+    upstream.membership[ISSUE] = {MODULE, OLD_MODULE}
+    original = upstream.handle
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        response = await original(request)
+        if request.method == "DELETE":
+            raise httpx2.ReadTimeout("private transport details")
+        return response
+
+    monkeypatch.setattr(upstream, "handle", handler)
+    result = await call(
+        server, "developer", "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "module_id": MODULE}
+    )
+    assert not result.is_error, result.content
+    assert result.structured_content["modules"] == [{"id": MODULE, "name": "Q4 Hardening"}]
+    assert mutations(upstream.requests) == [("DELETE", f"{PROJECT_PATH}modules/{OLD_MODULE}/module-issues/{ISSUE}/")]
 
 
 @pytest.mark.parametrize(
@@ -663,10 +643,8 @@ async def test_unconfirmed_destination_never_triggers_removal(
         if "/module-issues/" in request.url.path:
             if request.method == "POST":
                 attempted = True
-                upstream.requests.append(request)
                 return httpx2.Response(status)
             if attempted and request.method == "GET":
-                upstream.requests.append(request)
                 return httpx2.Response(403)
         return await original(request)
 
@@ -743,50 +721,79 @@ async def test_cleanup_of_a_partial_create_requires_delete_permission(
     message: str,
 ) -> None:
     """Recovery cannot exercise a permission the caller does not have."""
-    from app.plane.client import PlaneClient
-
     created: list[str] = []
     deleted: list[str] = []
     original = upstream.handle
 
     async def handler(request: httpx2.Request) -> httpx2.Response:
         if request.method == "POST" and request.url.path.endswith("/issues/"):
-            upstream.requests.append(request)
             created.append(ISSUE)
             return httpx2.Response(201, json={"id": ISSUE, "name": "x"})
         if "/module-issues/" in request.url.path and request.method == "POST":
-            upstream.requests.append(request)
             return httpx2.Response(status, json={"detail": "relation write failed"})
         if request.method == "DELETE" and request.url.path.endswith(f"/issues/{ISSUE}/"):
-            upstream.requests.append(request)
             deleted.append(ISSUE)
             assert delete_status is not None
             return httpx2.Response(delete_status)
         if request.method == "GET" and request.url.path.endswith(f"/issues/{ISSUE}/"):
-            upstream.requests.append(request)
             if ISSUE in deleted:
                 return httpx2.Response(read_status, json={"id": ISSUE, "name": "x"})
             return httpx2.Response(200, json={"id": ISSUE, "name": "x"})
         return await original(request)
 
-    def factory(settings: Settings, *, api_key: str, transport: Any = None) -> Any:
-        return PlaneClient(settings, api_key=api_key, transport=httpx2.MockTransport(handler))
-
-    monkeypatch.setattr("app.services.upstream.PlaneClient", factory)
+    monkeypatch.setattr(upstream, "handle", handler)
     result = await call(server, grant, "create_work_item", {"project_id": PROJECT, "name": "x", "module_id": MODULE})
     assert result.is_error
     assert created == [ISSUE]
     assert deleted == ([ISSUE] if delete_status is not None else [])
     assert ISSUE in result.content[0].text and message in result.content[0].text
-    assert [request.method for request in wrote(upstream)] == ["POST", "POST"] + ["DELETE"] * len(deleted)
+    assert mutations(upstream.requests) == [
+        ("POST", ISSUES_PATH),
+        ("POST", f"{PROJECT_PATH}modules/{MODULE}/module-issues/"),
+        *([("DELETE", ITEM_PATH)] if delete_status is not None else []),
+    ]
     if delete_status in (204, 500):
-        assert [request.method for request in upstream.requests[-2:]] == ["DELETE", "GET"]
+        assert request_trace(upstream.requests[-2:]) == [("DELETE", ITEM_PATH), ("GET", ITEM_PATH)]
+
+
+@pytest.mark.parametrize("read_status", [200, 403])
+async def test_acknowledged_create_membership_without_confirmation_retains_item(
+    server: GuardedServer, upstream: Upstream, monkeypatch: pytest.MonkeyPatch, read_status: int
+) -> None:
+    upstream.module_write_sticks = False
+    original = upstream.handle
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        if read_status == 403 and request.method == "GET" and "/module-issues/" in request.url.path:
+            return httpx2.Response(403)
+        return await original(request)
+
+    monkeypatch.setattr(upstream, "handle", handler)
+    result = await call(
+        server,
+        "maintainer",
+        "create_work_item",
+        {"project_id": PROJECT, "name": "Retain on unconfirmed membership", "module_id": MODULE},
+    )
+    assert result.is_error
+    text = result.content[0].text
+    assert ISSUE in text
+    assert ("Stored modules" if read_status == 200 else "membership verification failed") in text
+    assert mutations(upstream.requests) == [
+        ("POST", ISSUES_PATH),
+        ("POST", f"{PROJECT_PATH}modules/{MODULE}/module-issues/"),
+    ]
 
 
 @pytest.mark.parametrize("tool", ["create_work_item", "create_comment"])
 @pytest.mark.parametrize("failure", ["timeout", "503", "429", "malformed", "empty", "invalid object", "redirect"])
 async def test_failed_write_is_sent_once_and_returns_a_safe_mcp_error(
-    server: GuardedServer, upstream: Upstream, monkeypatch: pytest.MonkeyPatch, tool: str, failure: str
+    server: GuardedServer,
+    upstream: Upstream,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    tool: str,
+    failure: str,
 ) -> None:
     private = "private upstream data"
     replies = {
@@ -799,7 +806,6 @@ async def test_failed_write_is_sent_once_and_returns_a_safe_mcp_error(
     }
 
     async def handler(request: httpx2.Request) -> httpx2.Response:
-        upstream.requests.append(request)
         if failure == "timeout":
             raise httpx2.ReadTimeout(private)
         return replies[failure]
@@ -813,7 +819,7 @@ async def test_failed_write_is_sent_once_and_returns_a_safe_mcp_error(
     result = await call(server, "maintainer", tool, args)
     assert result.is_error
     text = result.content[0].text
-    assert "private" not in text
+    assert "private" not in str(result) + caplog.text
     if failure == "429":
         assert "rate limit" in text
     else:

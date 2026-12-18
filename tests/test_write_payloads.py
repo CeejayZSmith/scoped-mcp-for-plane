@@ -7,11 +7,11 @@ compatibility. CE v1.5.1 can silently ignore a PATCH containing only `state_id`.
 from __future__ import annotations
 
 import pytest
+from conftest import LABEL_OPS as LABEL
+from conftest import STATE_TODO as STATE
+from pydantic import ValidationError
 
 from app.plane.schemas import CreateWorkItem, UpdateWorkItem
-
-STATE = "33333333-3333-3333-3333-333333333333"
-LABEL = "55555555-5555-5555-5555-555555555555"
 
 
 def test_create_sends_the_state_under_both_names() -> None:
@@ -34,14 +34,14 @@ def test_an_absent_state_is_not_sent_as_null() -> None:
 
 
 def test_a_blank_state_is_refused_rather_than_sent() -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(ValidationError, match="state_id"):
         CreateWorkItem(name="x", state_id="")
 
 
 def test_work_item_payloads_reject_module_id() -> None:
     """Membership uses a separate relation request; Plane can ignore `module_id` in the body."""
-    with pytest.raises(ValueError):
+    with pytest.raises(ValidationError, match="module_id"):
         CreateWorkItem(name="x", module_id=STATE)  # type: ignore[call-arg]
-    with pytest.raises(ValueError):
+    with pytest.raises(ValidationError, match="module_id"):
         UpdateWorkItem(module_id=STATE)  # type: ignore[call-arg]
     assert "module_id" not in CreateWorkItem(name="x").payload()

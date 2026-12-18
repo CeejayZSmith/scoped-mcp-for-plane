@@ -7,19 +7,18 @@ stays offline.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable
+from collections.abc import Callable
 from typing import Any
 
 import httpx2
 import pytest
-from conftest import LABEL_OPS, MODULE, OTHER_PROJECT, PROJECT, STATE_DONE, STATE_TODO, settings
+from conftest import ISSUE, LABEL_OPS, MODULE, OTHER_PROJECT, PROJECT, STATE_DONE, STATE_TODO, MockPlane
 from mcp import Client
 from mcp.types import TextContent
 
 from app import auth
-from app.config import Settings, Token
+from app.config import Token
 from app.mcp.server import GuardedServer
-from app.mcp.tools.registry import register_tools
 
 
 def page(rows: list[dict[str, Any]], *, cursor: str | None = None, more: bool = False) -> dict[str, Any]:
@@ -39,7 +38,6 @@ class Upstream:
         self.requests: list[httpx2.Request] = []
 
     async def handle(self, request: httpx2.Request) -> httpx2.Response:
-        self.requests.append(request)
         key = (request.method, request.url.path)
         handler = self.routes.get(key)
         if handler is None:
@@ -47,12 +45,9 @@ class Upstream:
         body = handler(request) if callable(handler) else handler
         return httpx2.Response(200, json=body)
 
-    def transport(self) -> httpx2.MockTransport:
-        return httpx2.MockTransport(self.handle)
-
 
 @pytest.fixture
-def patched(monkeypatch: pytest.MonkeyPatch) -> Callable[[dict[tuple[str, str], Any]], Upstream]:
+def patched(mock_plane: MockPlane) -> Callable[[dict[tuple[str, str], Any]], Upstream]:
     """Point PlaneClient at a scripted upstream."""
 
     def install(routes: dict[tuple[str, str], Any]) -> Upstream:
@@ -64,22 +59,10 @@ def patched(monkeypatch: pytest.MonkeyPatch) -> Callable[[dict[tuple[str, str], 
         }
         upstream = Upstream(routes)
 
-        def client_factory(settings: Settings, *, api_key: str, transport: Any = None) -> Any:
-            from app.plane.client import PlaneClient
-
-            return PlaneClient(settings, api_key=api_key, transport=upstream.transport())
-
-        monkeypatch.setattr("app.services.upstream.PlaneClient", client_factory)
+        mock_plane(upstream.handle, upstream.requests)
         return upstream
 
     return install
-
-
-@pytest.fixture
-async def server() -> AsyncIterator[GuardedServer]:
-    s = GuardedServer("plane-mcp", settings=settings())
-    register_tools(s, settings())
-    yield s
 
 
 def as_token(grant: str = "maintainer", **overrides: Any) -> Any:
@@ -93,7 +76,7 @@ def reset(token: Any) -> None:
 
 
 WORK_ITEM = {
-    "id": "66666666-6666-6666-6666-666666666666",
+    "id": ISSUE,
     "name": "Move Caddy config",
     "description_html": "<p>do it</p>",
     "priority": "high",
