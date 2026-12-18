@@ -159,7 +159,6 @@ for live CE testing.
 - [Deployment, permissions and migration](docs/deployment.md)
 - [Plane REST v1 compatibility and smoke checks](docs/plane-rest-v1.md)
 - [Development checks](docs/checks.md)
-- `NOTES.md` — findings from auditing the spec against Plane.
 - `CHANGELOG.md` — dated record.
 
 > **Independent project.** Not affiliated with, endorsed by, or supported by
