@@ -80,12 +80,13 @@ message naming the permission, before Plane is asked.
 Moving a work item into a `completed` state needs **two** independent things:
 
 1. the token holds `state:set-completed`, and
-2. the token's upstream does not list that state group in
-   `forbidden_state_groups` (default: `["completed"]`).
+2. the target state's **name** is in the token's upstream `states` allowlist.
 
-The default configuration therefore keeps agents out of Done while a `reviewer`
-token on an upstream with `forbidden_state_groups: []` can close work. An agent
-that finishes should post a comment with evidence and leave the state alone.
+States are allowlisted by name, not by group: an upstream lists the states it
+may move work into (`["*"]` allows any). The default `agent` upstream lists the
+stock Plane states except completion, so agents cannot close work; a `reviewer`
+or `pm` upstream with `"*"` can. An agent that finishes should post a comment
+with evidence and leave the state alone.
 
 ---
 
@@ -128,8 +129,9 @@ is the only reversible removal.
 |---|---|
 | Tool surface | `TOOL_PERMISSIONS` maps every tool to one permission; anything unlisted is neither shown nor callable |
 | Arguments | Field-level permissions; a refused field stops the request before Plane is called |
-| Project allowlist | Every request must be for a project in the **intersection** of `PLANE_ALLOWED_PROJECTS` and the token's own list |
-| State gate | Completion needs `state:set-completed` **and** an upstream that permits it; the group is read from Plane, never trusted from the caller |
+| Project allowlist | Each token lists its projects; `["*"]` defers to the upstream Plane key, whose own access is the boundary |
+| State allowlist | A work item may only be moved into a state whose name is in the upstream's `states` (`["*"]` allows any); the name is read from Plane, never trusted from the caller |
+| Completion gate | A `completed`-group state additionally needs `state:set-completed` on the token |
 | Upstream | The Plane key never leaves the server; one Plane identity per upstream gives real attribution |
 | Plane role | The dedicated Plane user should be Contributor on one project only (deployment step) |
 | Network | Two internal Docker networks, no published ports |
@@ -141,68 +143,105 @@ behind, which the tests assert.
 
 ## Configuration
 
-Copy `.env.example` to `.env`, `chmod 600`, and fill it in.
+Config is **data, secrets are references**. Policy lives in `config.json`;
+every secret in it is a *name*, resolved at startup from the environment, a
+`*_FILE` path, `/run/secrets`, or `./.secrets`. The config file can therefore
+be reviewed and versioned without leaking a Plane key or a bearer token, and
+`docker compose restart` reloads it.
 
-| Variable | Required | Default |
-|---|---|---|
-| `PLANE_BASE_URL` | no | `http://plane.example.com:80` |
-| `PLANE_HOST_HEADER` | no | `plane.example.com` |
-| `PLANE_WORKSPACE_SLUG` | no | `example` |
-| `PLANE_ALLOWED_PROJECTS` | **yes** | — |
-| `PLANE_TOKENS` | **yes** | — |
-| `PLANE_MCP_ALLOWED_HOSTS` | no | `["plane-mcp", "plane-mcp:*"]` |
-| `LOG_LEVEL` | no | `INFO` |
+### Quick start
 
-### `PLANE_TOKENS`
+```bash
+PLANE_API_KEY=... PLANE_PROJECT_ID=<uuid> PLANE_URL=https://plane.example.com ./setup.sh
+docker compose up -d
+```
 
-One JSON object with `upstreams` and `tokens`:
+The script prompts for anything not given, writes `.secrets/agent` and
+`.secrets/tokens` (mode 600), writes a `config.json` that refers to them, and
+prints the one generated MCP token to your terminal. That is the only place it
+is ever shown: nothing is logged and the server never writes it. Give it to your
+client and use it. Lose it, and rerun `./setup.sh`.
+
+### `config.json`
 
 ```json
 {
+  "plane": { "url": "http://plane.example.com:80", "host_header": "plane.example.com", "workspace_slug": "example" },
+  "mcp_allowed_hosts": ["plane-mcp", "plane-mcp:*"],
+  "log_level": "INFO",
   "upstreams": {
-    "default": { "plane_key": "<Plane PAT>" },
-    "review":  { "plane_key": "<another Plane PAT>", "forbidden_state_groups": [] }
+    "default": { "plane_key_ref": "agent", "states": ["Backlog", "Todo", "In Progress"] },
+    "pm":      { "plane_key_ref": "pm",    "states": ["*"] }
   },
   "tokens": {
-    "<token>": {
-      "name": "open-webui",
-      "grant": "developer",
-      "projects": ["<project uuid>"]
-    },
-    "<token>": {
-      "name": "review-bot",
-      "grant": "reviewer",
-      "upstream": "review",
-      "projects": ["<project uuid>"]
-    },
-    "<token>": {
-      "name": "triage",
-      "permissions": ["project:list", "work_item:list", "work_item:get"],
-      "projects": ["<project uuid>"]
-    }
+    "open-webui": { "token_ref": "open-webui", "name": "open-webui", "grant": "developer", "upstream": "default", "projects": ["<project uuid>"] }
   }
 }
 ```
 
 | Field | Required | Meaning |
 |---|---|---|
-| `upstreams.<name>.plane_key` | yes | The Plane personal access token for this upstream |
-| `upstreams.<name>.forbidden_state_groups` | no | State groups never settable on this upstream (default `["completed"]`) |
-| `tokens.<token>.name` | yes | Short non-secret label, used in logs and errors |
-| `tokens.<token>.grant` | one of | A named grant |
-| `tokens.<token>.permissions` | one of | An explicit permission list |
-| `tokens.<token>.upstream` | no | Which upstream to act as; omit to use the one named `default` |
-| `tokens.<token>.projects` | yes | This token's own project allowlist |
+| `plane.url`, `plane.host_header`, `plane.workspace_slug` | no | Where Plane is |
+| `mcp_allowed_hosts` | no | Accepted `Host` values (421 otherwise) |
+| `log_level` | no | `INFO` |
+| `upstreams.<name>.plane_key_ref` | yes | The secret name holding this upstream's Plane key |
+| `upstreams.<name>.states` | yes | State names this upstream may move work into, or `["*"]` |
+| `tokens.<ref>.token_ref` | yes | The secret name holding this bearer token |
+| `tokens.<ref>.name` | yes | Short non-secret label, used in logs and errors |
+| `tokens.<ref>.grant` | one of | A named grant |
+| `tokens.<ref>.permissions` | one of | An explicit permission list |
+| `tokens.<ref>.upstream` | no | Which upstream to act as; omit only if an upstream is named `default` |
+| `tokens.<ref>.projects` | yes | Project UUIDs, or `["*"]` to defer to the Plane key |
 
-Startup is **fail-closed**: a missing allowlist, no upstreams, no tokens, a
-token shorter than 32 characters, a blank `plane_key`, an unknown grant or
-permission, a dependent permission without its base, `grant` and `permissions`
-together, an undefined upstream, or a token whose projects do not intersect
-`PLANE_ALLOWED_PROJECTS` all abort the process.
+`["*"]` must be the only element when used. A missing `config.json` falls back
+to the built-in default (one `default` upstream, stock states except completion,
+one `open-webui` token); startup then still fails closed until that token has a
+secret.
 
-The old flat consumer table is a **hard break**: `PLANE_TOKENS` must have
-`upstreams` and `tokens`, and anything else is rejected with that message.
+### Secrets
 
+Resolution order for each secret, first that exists wins:
+
+1. the environment variable (`PLANE_KEY__<REF>`, `MCP_TOKEN__<ref>`);
+2. `<VAR>_FILE`, a path to a file holding it;
+3. `/run/secrets/<name>` (Docker `secrets:`);
+4. `./.secrets/<name>`.
+
+The upstream named `default` also accepts `PLANE_API_KEY`, which is what the
+quick-start script relies on. Setting both a variable and its `_FILE`, or a
+variable to a blank value, is an error, not a fall-through. With a read-only
+root filesystem the secrets file is mounted, never written by the server.
+
+### Three roles
+
+For a coder/reviewer/project-manager split, run `./setup-roles.sh`. It writes
+one Plane key per identity and one token per agent, and a `config.json` like:
+
+| Upstream | States | Token | Grant |
+|---|---|---|---|
+| `coder` | Backlog, Todo, In Progress, Ready for Review, In Test | `coder-agent-a`, `coder-agent-b` | `developer` |
+| `reviewer` | the coder states + Agent Verified | `reviewer-agent-a` | `reviewer` |
+| `pm` | `*` | `open-webui-pm` | `maintainer` minus delete |
+
+The role script **assumes a custom workflow**: stock Plane has no *Ready for
+Review*, *In Test* or *Agent Verified*. Create those states in Plane, or edit
+the `states` lists to your own. A state not in a list is refused at request
+time, naming the list.
+
+The PM token uses an explicit permission list rather than `maintainer` so a chat
+client cannot permanently delete a work item; add `work_item:delete` to the list
+if you want that.
+
+State names are per project in Plane, and startup cannot know them, so keep
+workflow state names consistent across the projects a token covers. If a state
+exists under a different name on one project, that move is refused and the error
+names the allowlist.
+
+Startup is **fail-closed**: no upstreams, no tokens, a missing or blank secret,
+an empty project or state list, a token shorter than 32 characters, an unknown
+grant or permission, a dependent permission without its base, `grant` and
+`permissions` together, a wildcard mixed with explicit entries, or an undefined
+upstream all abort the process.
 ---
 
 ## Running
@@ -210,11 +249,16 @@ The old flat consumer table is a **hard break**: `PLANE_TOKENS` must have
 ### Docker (production shape)
 
 ```bash
-cp .env.example .env && chmod 600 .env   # then edit
+./setup.sh                        # writes config.json and .secrets/
 docker compose build
 docker compose up -d
 docker compose logs -f
 ```
+
+`config.json` is bind-mounted read-only and the secrets are Docker `secrets:`
+under `/run/secrets`. Changing a grant or a state list is an edit to
+`config.json`; rotating a key or a token is a change under `.secrets/`. Either
+way, `docker compose restart plane-mcp` applies it.
 
 The container runs as uid 10001 with a **read-only root filesystem**,
 `cap_drop: ALL`, `no-new-privileges`, a `/tmp` tmpfs and no published ports. It
@@ -227,15 +271,16 @@ uv sync --extra dev
 uv run uvicorn app.entrypoint:factory --factory --port 8000
 ```
 
-Set the same environment variables, or use a local `.env`.
+Point `PLANE_CONFIG_FILE` at your `config.json` (default: `./config.json`) and
+let the resolver find `.secrets/` in the working directory.
 
 ---
 
 ## Tokens: create, change, revoke
 
-Tokens live only in `PLANE_TOKENS` in `.env`. There is no database and no API
-to manage them: a token is a key in the JSON, and a change takes effect on the
-next restart.
+Tokens live in `config.json` as *references*; the values live in the secrets
+store. There is no database and no API to manage them: a edit plus a restart is
+the whole lifecycle.
 
 **Create a token**
 
@@ -243,34 +288,35 @@ next restart.
 python -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
-Add it under `tokens` with a `name`, one of `grant`/`permissions`, and its
-`projects`, then restart the container:
+Add `token_ref: "<ref>"` under `tokens` with a `name`, one of
+`grant`/`permissions`, and `projects`, and put `<ref>=<value>` in `.secrets/tokens`
+(or set `MCP_TOKEN__<ref>`). Then:
 
 ```bash
 docker compose restart plane-mcp
 ```
 
-Give the token to the client (Open WebUI: MCP server settings; OpenCode: the
+Give the value to the client (Open WebUI: MCP server settings; OpenCode: the
 `headers` of its remote MCP entry). Never put a Plane key in a client.
 
 **Change what a token may do**
 
-Edit its `grant`, or replace it with a `permissions` list, and restart. A token
-cannot hold both. If you need a capability the grants do not describe, list the
-exact permissions; the startup validator rejects any combination that would be
-meaningless (such as `state:set-completed` alone).
+Edit its `grant`, or replace it with a `permissions` list, in `config.json` and
+restart. A token cannot hold both. If you need a capability the grants do not
+describe, list the exact permissions; the startup validator rejects any
+combination that would be meaningless (such as `state:set-completed` alone).
 
 **Revoke a token**
 
-Delete its entry from `tokens` and restart. The next request with that bearer
-value gets `401`, and any MCP session it opened stops working. If a token may
-have leaked, revoke it *and* rotate the `plane_key` of its upstream, because the
-token never held that key.
+Delete its entry from `tokens`, remove its line from `.secrets/tokens`, and
+restart. The next request with that bearer value gets `401`, and any MCP session
+it opened stops working. If a token may have leaked, revoke it *and* rotate the
+Plane key of its upstream, because the token never held that key.
 
 **Rotate an upstream key**
 
-Replace `plane_key` for that upstream and restart. Every token using it keeps
-working; no token changes.
+Replace `.secrets/<ref>` and restart. Every token using it keeps working; no
+token changes.
 
 **Audit who did what**
 
@@ -286,7 +332,7 @@ activity log. To attribute agents separately, give each agent its own upstream
 |---|---|
 | Type | MCP (Streamable HTTP) |
 | URL | `http://plane-mcp:8000/mcp` |
-| Auth | Bearer — a token from `PLANE_TOKENS` |
+| Auth | Bearer — an MCP token from your secrets store |
 
 Open WebUI connects server-side, so it sends no `Origin` header and needs no CORS
 configuration.

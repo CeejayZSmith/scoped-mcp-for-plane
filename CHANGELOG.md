@@ -2,6 +2,43 @@
 
 Dated record of decisions and changes. Newest first.
 
+## 2026-12-11 — config file, referenced secrets, state allowlists  (0.3.0)
+
+Internal, pre-release change; no backward-compatibility shims are provided for
+the withdrawn environment variables.
+
+### Changed
+
+- **Config is a file, secrets are references.** `config.json` holds policy only;
+  every secret in it is a name (`plane_key_ref`, `token_ref`) resolved at
+  startup by `app/secrets.py`. The config can be versioned without leaking a
+  Plane key or a bearer token. Seen from `docker compose restart`.
+  `PLANE_BASE_URL`, `PLANE_HOST_HEADER`, `PLANE_WORKSPACE_SLUG`,
+  `PLANE_MCP_ALLOWED_HOSTS`, `LOG_LEVEL` and `PLANE_TOKENS` are no longer read.
+- **Secret resolution order** (`app/secrets.py`): environment → `<VAR>_FILE` →
+  `/run/secrets/<name>` → `./.secrets/<name>`. The `default` upstream also
+  accepts `PLANE_API_KEY` as a one-key shorthand. Setting both a variable and
+  its `_FILE`, or a blank value, is an error rather than a fall-through.
+- **State gate is an allowlist of names.** `forbidden_state_groups` is gone;
+  each upstream lists the state names it may move work into, or `["*"]`. A
+  `completed`-group state still also needs `state:set-completed` on the token
+  (the two-gate rule is unchanged). A state outside the list raises
+  `StateNotInAllowlist`, naming the list, distinct from `StateNotFound`.
+- **Project allowlist is per token.** The global `PLANE_ALLOWED_PROJECTS` is
+  gone; a token lists its projects, or `["*"]` to defer to the Plane key's own
+  access. `["*"]` must be the only element.
+- **Quick start and roles.** `setup.sh` takes a Plane key and URL and writes a
+  working `config.json` plus `.secrets/`, and prints the one generated token
+  once. `setup-roles.sh` builds the coder/reviewer/project-manager shape. The
+  PM token is `maintainer` minus `work_item:delete`.
+
+### Notes
+
+- The setup scripts prove the generated `config.json` validates before printing
+  tokens, using the same `ConfigFile` model the server loads.
+- The role script assumes a custom workflow (Ready for Review, In Test, Agent
+  Verified); stock states differ (NOTES.md F11).
+
 ## 2026-12-10 — fix: `module_id` was silently ignored, and no read exposed modules
 
 Reported against the deployed server: `create_work_item` / `update_work_item`
