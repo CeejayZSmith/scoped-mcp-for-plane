@@ -127,7 +127,6 @@ policy might look like this:
 planner token has no state permission. Startup is fail-closed and rejects a
 missing or blank secret, an unknown grant or permission, a token shorter than
 32 characters, an empty allowlist and other invalid combinations. See
-[deployment](docs/deployment.md) for origin rules and
 [`.env.example`](.env.example) for secret sources.
 
 ## Compatibility
