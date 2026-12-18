@@ -2,7 +2,13 @@
 **
 !README.md
 !pyproject.toml
-!app/**/*.py
+# The classic builder prunes ignored directories unless an exception
+# starts with their literal path. A single !app/**/*.py loses subpackages.
+!app/*.py
+!app/mcp/*.py
+!app/mcp/tools/*.py
+!app/plane/*.py
+!app/services/*.py
 # Also exclude local Python files inside generated or private subtrees.
 **/.secrets*/**
 **/.plane-setup-*/**
