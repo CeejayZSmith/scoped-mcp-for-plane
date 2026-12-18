@@ -58,6 +58,7 @@ def register_write_tools(server: GuardedServer, settings: Settings) -> None:
         module_id: Annotated[str | None, Field(description="Module to file it in")] = None,
         state_id: Annotated[str | None, Field(description="State to set; its group must be permitted")] = None,
         label_ids: Annotated[list[str] | None, Field(description="Label ids to attach")] = None,
+        assignee_ids: Annotated[list[str] | None, Field(description="Member ids to assign")] = None,
         priority: Priority = None,
     ) -> dict[str, Any]:
         """Create a work item in a project.
@@ -74,6 +75,7 @@ def register_write_tools(server: GuardedServer, settings: Settings) -> None:
             module_id=module_id,
             state_id=state_id,
             labels=label_ids,
+            assignees=assignee_ids,
             priority=priority,  # type: ignore[arg-type]
         )
         item: WorkItem = await _guard(settings, token, writes.create_work_item(settings, token, project_id, body))
@@ -88,6 +90,8 @@ def register_write_tools(server: GuardedServer, settings: Settings) -> None:
         state_id: Annotated[str | None, Field(description="New state; its group must be permitted")] = None,
         module_id: Annotated[str | None, Field(description="Move it to this module")] = None,
         label_ids: Annotated[list[str] | None, Field(description="Replace labels with these ids")] = None,
+        assignee_ids: Annotated[list[str] | None, Field(description="Replace assignees with these member ids")]
+        | None = None,
         priority: Priority = None,
     ) -> dict[str, Any]:
         """Update a work item's name, description, state, module, labels or priority.
@@ -103,6 +107,7 @@ def register_write_tools(server: GuardedServer, settings: Settings) -> None:
             module_id=module_id,
             state_id=state_id,
             labels=label_ids,
+            assignees=assignee_ids,
             priority=priority,  # type: ignore[arg-type]
         )
         item: WorkItem = await _guard(

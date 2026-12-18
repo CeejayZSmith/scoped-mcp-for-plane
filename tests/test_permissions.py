@@ -12,7 +12,7 @@ from typing import Any
 
 import httpx2
 import pytest
-from conftest import ISSUE, PROJECT, STATE_DONE, STATE_TODO, settings
+from conftest import ISSUE, MEMBER, PROJECT, STATE_DONE, STATE_TODO, settings
 from mcp import Client
 
 from app import auth
@@ -240,3 +240,64 @@ async def test_moving_to_done_needs_the_permission_and_the_upstream(server: Guar
     )
     assert not allowed.is_error, allowed.content
     assert [request.method for request in plane.requests].count("PATCH") == 1
+
+
+# --- assignment -----------------------------------------------------------------
+#
+# Assignment is its own grant: a planner may file work and hand it out, but a
+# token that may only comment can do neither. Assignees are member ids from
+# `list_members`; the server does not pre-validate them, because Plane owns the
+# membership and answers with its own error.
+
+
+async def test_a_planner_cannot_start_work(server: GuardedServer, plane: Recorder) -> None:
+    """The named case: planners file and assign, but must not move to In Progress."""
+    planner = token(grant="planner")
+    assert "work_item:update" not in GRANTS["planner"]
+    assert "work_item:update:state" not in GRANTS["planner"]
+    assert "update_work_item" not in await names_for(server, planner)
+    result = await call_as(
+        server, planner, "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "state_id": STATE_TODO}
+    )
+    assert result.is_error
+    assert "not available" in (result.content[0].text or "")
+    assert plane.requests == []
+
+
+async def test_assignment_needs_its_own_permission(server: GuardedServer, plane: Recorder) -> None:
+    editor = token(permissions=["work_item:update"])
+    result = await call_as(
+        server,
+        editor,
+        "update_work_item",
+        {"project_id": PROJECT, "issue_id": ISSUE, "assignee_ids": [MEMBER]},
+    )
+    assert result.is_error
+    assert "work_item:assign" in (result.content[0].text or "")
+    assert plane.requests == []
+
+
+async def test_a_planner_can_assign_a_new_work_item(server: GuardedServer, plane: Recorder) -> None:
+    planner = token(grant="planner")
+    result = await call_as(
+        server,
+        planner,
+        "create_work_item",
+        {"project_id": PROJECT, "name": "File the outage", "assignee_ids": [MEMBER]},
+    )
+    assert not result.is_error, result.content
+    sent = json.loads([request for request in plane.requests if request.method == "POST"][0].content)
+    assert sent["assignees"] == [MEMBER]
+
+
+async def test_assignment_reaches_plane_on_update(server: GuardedServer, plane: Recorder) -> None:
+    maintainer = token(grant="maintainer")
+    result = await call_as(
+        server,
+        maintainer,
+        "update_work_item",
+        {"project_id": PROJECT, "issue_id": ISSUE, "assignee_ids": [MEMBER]},
+    )
+    assert not result.is_error, result.content
+    patch = [request for request in plane.requests if request.method == "PATCH"][0]
+    assert json.loads(patch.content) == {"assignees": [MEMBER]}

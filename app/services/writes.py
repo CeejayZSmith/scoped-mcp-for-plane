@@ -49,6 +49,7 @@ async def create_work_item(settings: Settings, token: Token, project_id: str, bo
             "priority": body.priority is not None,
             "labels": body.labels is not None,
             "module_id": body.module_id is not None,
+            "assignee_ids": body.assignees is not None,
         },
     )
     if body.state_id is not None:
@@ -81,6 +82,7 @@ async def update_work_item(
             "priority": body.priority is not None,
             "labels": body.labels is not None,
             "module_id": body.module_id is not None,
+            "assignee_ids": body.assignees is not None,
         },
     )
     if body.state_id is not None:

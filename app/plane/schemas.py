@@ -98,6 +98,10 @@ class WorkItem(PlaneModel):
     def label_ids(self) -> list[str]:
         return [label.id if isinstance(label, LabelRef) else label for label in self.labels]
 
+    @property
+    def assignee_ids(self) -> list[str]:
+        return [member.id if isinstance(member, MemberRef) else member for member in self.assignees]
+
 
 class Comment(PlaneModel):
     id: Uuid
@@ -135,6 +139,7 @@ class CreateWorkItem(BaseModel):
     module_id: Uuid | None = None
     state_id: Uuid | None = None
     labels: list[Uuid] | None = None
+    assignees: list[Uuid] | None = None
     priority: Priority | None = None
 
     def payload(self) -> dict[str, Any]:
@@ -153,6 +158,7 @@ class UpdateWorkItem(BaseModel):
     module_id: Uuid | None = None
     state_id: Uuid | None = None
     labels: list[Uuid] | None = None
+    assignees: list[Uuid] | None = None
     priority: Priority | None = None
 
     def payload(self) -> dict[str, Any]:
