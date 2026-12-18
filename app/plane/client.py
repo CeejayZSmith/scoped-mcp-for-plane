@@ -40,6 +40,8 @@ LABELS = "/projects/{project_id}/labels/"
 WORK_ITEMS = "/projects/{project_id}/issues/"
 WORK_ITEM = "/projects/{project_id}/issues/{issue_id}/"
 COMMENTS = "/projects/{project_id}/issues/{issue_id}/comments/"
+# Module membership: the authoritative list of work items in a module.
+MODULE_ISSUES = "/projects/{project_id}/modules/{module_id}/module-issues/"
 
 # Status codes worth retrying: transient at the server or at the proxy.
 _RETRY_STATUS = frozenset({500, 502, 503, 504, 429})

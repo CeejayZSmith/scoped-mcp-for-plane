@@ -29,6 +29,7 @@ from starlette.routing import Mount, Route
 from app.auth import BearerAuthMiddleware, SessionOwners
 from app.config import Settings
 from app.mcp.server import GuardedServer
+from app.mcp.tools.registry import register_tools
 
 
 def transport_security(settings: Settings) -> TransportSecuritySettings:
@@ -54,6 +55,7 @@ async def health(request: Request) -> Response:
 def build_mcp_app(settings: Settings) -> tuple[GuardedServer, Starlette]:
     """The MCP server object and its ASGI app, before auth is wrapped around it."""
     mcp = GuardedServer("plane-mcp", settings=settings)
+    register_tools(mcp, settings)
     app = mcp.streamable_http_app(transport_security=transport_security(settings))
     return mcp, app
 

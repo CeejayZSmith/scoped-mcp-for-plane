@@ -1,0 +1,292 @@
+"""Read tool tests.
+
+Driven through the SDK's in-memory `Client`, so the test exercises the real
+tool schemas and dispatch. The Plane upstream is a `MockTransport`, so the suite
+stays offline.
+"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator, Callable
+from typing import Any
+
+import httpx2
+import pytest
+from mcp import Client
+
+from app import auth
+from app.config import ConsumerProfile, Settings
+from app.mcp.server import GuardedServer
+from app.mcp.tools.registry import register_tools
+
+PROJECT = "11111111-1111-4111-8111-111111111111"
+OTHER_PROJECT = "aaaaaaaa-0000-0000-0000-000000000000"
+MODULE = "22222222-2222-2222-2222-222222222222"
+STATE_TODO = "33333333-3333-3333-3333-333333333333"
+STATE_DONE = "44444444-4444-4444-4444-444444444444"
+LABEL_OPS = "55555555-5555-5555-5555-555555555555"
+
+RW_TOKEN = "tok_owui_" + "a" * 40
+RO_TOKEN = "tok_agent_" + "b" * 40
+
+
+def settings() -> Settings:
+    kwargs: dict[str, Any] = {
+        "_env_file": None,
+        "plane_allowed_projects": [PROJECT],
+        "plane_consumers": {
+            RW_TOKEN: {
+                "name": "open-webui",
+                "profile": "read-write",
+                "plane_key": "k-rw",
+                "projects": [PROJECT],
+            },
+            RO_TOKEN: {
+                "name": "readonly-agent",
+                "profile": "read-only",
+                "plane_key": "k-ro",
+                "projects": [PROJECT],
+            },
+        },
+    }
+    return Settings(**kwargs)
+
+
+def consumer(profile: str = "read-write") -> ConsumerProfile:
+    return ConsumerProfile.model_validate(
+        {
+            "name": "open-webui" if profile == "read-write" else "readonly-agent",
+            "profile": profile,
+            "plane_key": "k",
+            "projects": [PROJECT],
+        }
+    )
+
+
+def page(rows: list[dict[str, Any]], *, cursor: str | None = None, more: bool = False) -> dict[str, Any]:
+    return {
+        "results": rows,
+        "next_cursor": cursor or "",
+        "next_page_results": more,
+        "count": len(rows),
+    }
+
+
+class Upstream:
+    """A scripted Plane, keyed by (method, path)."""
+
+    def __init__(self, routes: dict[tuple[str, str], Any]) -> None:
+        self.routes = routes
+        self.requests: list[httpx2.Request] = []
+
+    async def handle(self, request: httpx2.Request) -> httpx2.Response:
+        self.requests.append(request)
+        key = (request.method, request.url.path)
+        handler = self.routes.get(key)
+        if handler is None:
+            return httpx2.Response(404, json={"detail": f"no route {key}"})
+        body = handler(request) if callable(handler) else handler
+        return httpx2.Response(200, json=body)
+
+    def transport(self) -> httpx2.MockTransport:
+        return httpx2.MockTransport(self.handle)
+
+
+@pytest.fixture
+def patched(monkeypatch: pytest.MonkeyPatch) -> Callable[[dict[tuple[str, str], Any]], Upstream]:
+    """Point PlaneClient at a scripted upstream."""
+
+    def install(routes: dict[tuple[str, str], Any]) -> Upstream:
+        upstream = Upstream(routes)
+
+        def client_factory(settings: Settings, *, api_key: str, transport: Any = None) -> Any:
+            from app.plane.client import PlaneClient
+
+            return PlaneClient(settings, api_key=api_key, transport=upstream.transport())
+
+        monkeypatch.setattr("app.services.reads.PlaneClient", client_factory)
+        return upstream
+
+    return install
+
+
+@pytest.fixture
+async def server() -> AsyncIterator[GuardedServer]:
+    s = GuardedServer("plane-mcp", settings=settings())
+    register_tools(s, settings())
+    yield s
+
+
+def as_consumer(profile: str = "read-write") -> Any:
+    return auth._current_consumer.set(consumer(profile))
+
+
+def reset(token: Any) -> None:
+    auth._current_consumer.reset(token)
+
+
+WORK_ITEM = {
+    "id": "66666666-6666-6666-6666-666666666666",
+    "name": "Move Caddy config",
+    "description_html": "<p>do it</p>",
+    "priority": "high",
+    "sequence_id": 7,
+    "state": {"id": STATE_TODO, "name": "Todo", "group": "unstarted"},
+    "labels": [{"id": LABEL_OPS, "name": "ops"}],
+}
+
+
+async def test_list_projects_is_intersected_with_the_allowlist(server: GuardedServer, patched: Any) -> None:
+    patched(
+        {
+            ("GET", "/api/v1/workspaces/example/projects/"): page(
+                [
+                    {"id": PROJECT, "name": "Home Infra", "identifier": "HOME"},
+                    {"id": OTHER_PROJECT, "name": "Secret", "identifier": "SEC"},
+                ]
+            )
+        }
+    )
+    token = as_consumer()
+    try:
+        async with Client(server) as c:
+            result = await c.call_tool("list_projects", {})
+    finally:
+        reset(token)
+    assert result.structured_content is not None
+    names = [project["name"] for project in result.structured_content["result"]]
+    assert names == ["Home Infra"]
+
+
+async def test_list_projects_refuses_a_project_outside_the_allowlist(server: GuardedServer, patched: Any) -> None:
+    upstream = patched({("GET", f"/api/v1/workspaces/example/projects/{OTHER_PROJECT}/modules/"): page([])})
+    token = as_consumer()
+    try:
+        async with Client(server) as c:
+            result = await c.call_tool("list_modules", {"project_id": OTHER_PROJECT})
+    finally:
+        reset(token)
+    # The model reads the refusal; Plane is never asked.
+    assert result.is_error
+    assert "allowlist" in (result.content[0].text or "")  # type: ignore[union-attr]
+    assert upstream.requests == []
+
+
+async def test_list_work_items_paginates_across_pages(server: GuardedServer, patched: Any) -> None:
+    first = dict(WORK_ITEM)
+    second = {**WORK_ITEM, "id": "77777777-7777-7777-7777-777777777777", "name": "Second"}
+
+    def handler(request: httpx2.Request) -> dict[str, Any]:
+        if request.url.params.get("cursor") == "100:1:0":
+            return page([second])
+        return page([first], cursor="100:1:0", more=True)
+
+    patched({("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/issues/"): handler})
+    token = as_consumer()
+    try:
+        async with Client(server) as c:
+            result = await c.call_tool("list_work_items", {"project_id": PROJECT})
+    finally:
+        reset(token)
+    assert result.structured_content is not None
+    assert [item["name"] for item in result.structured_content["result"]] == ["Move Caddy config", "Second"]
+
+
+async def test_list_work_items_filters_state_client_side(server: GuardedServer, patched: Any) -> None:
+    other = {
+        **WORK_ITEM,
+        "id": "88888888-8888-8888-8888-888888888888",
+        "state": {"id": STATE_DONE, "name": "Done", "group": "completed"},
+    }
+    patched({("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/issues/"): page([WORK_ITEM, other])})
+    token = as_consumer()
+    try:
+        async with Client(server) as c:
+            result = await c.call_tool("list_work_items", {"project_id": PROJECT, "state_id": STATE_DONE})
+    finally:
+        reset(token)
+    assert result.structured_content is not None
+    assert [item["id"] for item in result.structured_content["result"]] == [other["id"]]
+
+
+async def test_list_work_items_filters_module_through_module_endpoint(server: GuardedServer, patched: Any) -> None:
+    upstream = patched(
+        {("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/modules/{MODULE}/module-issues/"): page([WORK_ITEM])}
+    )
+    token = as_consumer()
+    try:
+        async with Client(server) as c:
+            result = await c.call_tool("list_work_items", {"project_id": PROJECT, "module_id": MODULE})
+    finally:
+        reset(token)
+    assert result.structured_content is not None
+    assert len(result.structured_content["result"]) == 1
+    # The project's full work item list must not have been requested.
+    assert all("module-issues" in str(r.url.path) for r in upstream.requests)
+
+
+async def test_list_work_items_limit_caps_results(server: GuardedServer, patched: Any) -> None:
+    rows = [{**WORK_ITEM, "id": f"{i}" * 8 + "-0000-0000-0000-000000000000"} for i in range(1, 4)]
+    patched({("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/issues/"): page(rows)})
+    token = as_consumer()
+    try:
+        async with Client(server) as c:
+            result = await c.call_tool("list_work_items", {"project_id": PROJECT, "limit": 2})
+    finally:
+        reset(token)
+    assert result.structured_content is not None
+    assert len(result.structured_content["result"]) == 2
+
+
+async def test_get_work_item_returns_description(server: GuardedServer, patched: Any) -> None:
+    issue = WORK_ITEM["id"]
+    patched({("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/issues/{issue}/"): WORK_ITEM})
+    token = as_consumer()
+    try:
+        async with Client(server) as c:
+            result = await c.call_tool("get_work_item", {"project_id": PROJECT, "issue_id": issue})
+    finally:
+        reset(token)
+    assert result.structured_content is not None
+    assert result.structured_content["description_html"] == "<p>do it</p>"
+
+
+async def test_list_comments(server: GuardedServer, patched: Any) -> None:
+    issue = WORK_ITEM["id"]
+    patched(
+        {
+            ("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/issues/{issue}/comments/"): page(
+                [{"id": "c1", "comment_html": "<p>hi</p>", "actor": {"id": "user-1"}}]
+            )
+        }
+    )
+    token = as_consumer()
+    try:
+        async with Client(server) as c:
+            result = await c.call_tool("list_comments", {"project_id": PROJECT, "issue_id": issue})
+    finally:
+        reset(token)
+    assert result.structured_content is not None
+    assert result.structured_content["result"][0]["actor_id"] == "user-1"
+
+
+async def test_all_read_tools_are_marked_read_only(server: GuardedServer) -> None:
+    token = as_consumer("read-only")
+    try:
+        async with Client(server) as c:
+            tools = (await c.list_tools()).tools
+    finally:
+        reset(token)
+    assert {tool.name for tool in tools} == {
+        "list_projects",
+        "list_modules",
+        "list_states",
+        "list_labels",
+        "list_work_items",
+        "get_work_item",
+        "list_comments",
+    }
+    assert all(tool.annotations is not None and tool.annotations.read_only_hint for tool in tools)
+    assert all(tool.annotations is not None and tool.annotations.destructive_hint is False for tool in tools)
+    # The human-readable title is a separate field, not an annotation.
+    assert all(tool.title for tool in tools)
