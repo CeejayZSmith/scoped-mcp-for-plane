@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import secrets
+import stat
 import tempfile
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -37,11 +38,25 @@ def exclusive(root: Path) -> Iterator[None]:
         os.close(fd)
 
 
+def _protect(fd: int, mode: int) -> None:
+    # An enclosing setgid directory can silently override our primary group.
+    # Only adjust newly created objects via their open descriptors.
+    gid = os.getegid()
+    try:
+        os.fchown(fd, -1, gid)
+        os.fchmod(fd, mode)
+    except OSError:
+        raise SetupError("cannot secure files; check POSIX group ownership and mode support") from None
+    info = os.fstat(fd)
+    if info.st_gid != gid or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != mode:
+        raise SetupError("filesystem did not preserve the required owner, group and mode")
+
+
 def _write(path: Path, text: str) -> None:
     with path.open("x", encoding="utf-8", newline="") as file:
+        _protect(file.fileno(), 0o640)
         file.write(text)
         file.flush()
-        os.fchmod(file.fileno(), 0o640)
         os.fsync(file.fileno())
 
 
@@ -73,7 +88,11 @@ def publish(root: Path, config: ConfigFile, keys: Mapping[str, SecretStr]) -> No
         _write(store / "tokens", "".join(lines))
         _write(store / PENDING, config.model_dump_json(indent=2, exclude_none=True) + "\n")
         _validate(store / PENDING, store)
-        store.chmod(0o750)
+        fd = os.open(store, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            _protect(fd, 0o750)
+        finally:
+            os.close(fd)
         require_empty(root)
         # Publish credentials with their matching policy inside. A process kill
         # between these renames leaves a complete set for --recover.

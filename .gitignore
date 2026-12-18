@@ -24,4 +24,14 @@ compose.override.y*ml
 compose.private.y*ml
 config.json.*
 .secrets.bak*
+*.pem
+*.key
+*.p12
+*.pfx
+*.bak
+*.backup
+.bearer-token*
+setup-input*.json
+credentials*.json
+compose.*.local.y*ml
 plane-lab/.state/

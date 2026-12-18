@@ -173,9 +173,18 @@ def main(root: Path, argv: list[str] | None = None) -> int:
     return 0
 
 
-if __name__ == "__main__":
-    checkout = Path("/install")
+def container_main(checkout: Path) -> int:
     os.umask(0o077)
     # The one-shot service starts with SETUID only, and the runtime's group.
-    os.setuid(checkout.stat().st_uid)
-    raise SystemExit(main(checkout))
+    try:
+        if os.getegid() != 10001:
+            raise SetupError("setup must use the runtime group (10001)")
+        os.setuid(checkout.stat().st_uid)
+    except (OSError, SetupError):
+        print("Cannot assume checkout ownership with group 10001; check the Compose user mapping.", file=sys.stderr)
+        return 1
+    return main(checkout)
+
+
+if __name__ == "__main__":
+    raise SystemExit(container_main(Path("/install")))

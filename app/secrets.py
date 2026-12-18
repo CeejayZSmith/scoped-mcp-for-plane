@@ -18,9 +18,8 @@ print it. Nothing in this module writes.
 Two namespaces exist:
 
 * Plane API keys: `PLANE_KEY__<ref>` / `PLANE_KEY__<ref>_FILE` /
-  `/run/secrets/<ref>` / `./.secrets/<ref>`. The upstream named `default` also
-  accepts the shorthand `PLANE_API_KEY`, which is what the quick-start setup
-  writes so "one key" stays a one-variable experience.
+  `/run/secrets/<ref>` / `./.secrets/<ref>`. The key reference `default` also
+  accepts the shorthand `PLANE_API_KEY`.
 * MCP bearer tokens: `MCP_TOKEN__<ref>` / `MCP_TOKEN__<ref>_FILE` /
   `/run/secrets/tokens` (a `ref=value` file) or `./.secrets/tokens`.
 """
@@ -29,6 +28,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
@@ -73,15 +73,34 @@ class SecretResolver:
     def _read(self, path: Path) -> str:
         try:
             return path.read_text(encoding="utf-8")
-        except OSError as exc:
-            raise SecretError(f"cannot read secret file {path}: {exc}") from exc
+        except (OSError, UnicodeError):
+            raise SecretError(f"cannot read secret file {path}") from None
+
+    def _managed(self, directory: Path, name: str) -> str | None:
+        """Open only a regular file immediately inside a real secret directory."""
+        try:
+            # Existing deployments may grant search but not listing on the directory.
+            parent = os.open(directory, os.O_DIRECTORY | getattr(os, "O_PATH", os.O_RDONLY) | os.O_NOFOLLOW)
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            finally:
+                os.close(parent)
+            with os.fdopen(fd, encoding="utf-8") as file:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise SecretError(f"expected a regular secret file: {directory / name}")
+                return file.read()
+        except FileNotFoundError:
+            return None
+        except (OSError, UnicodeError):
+            raise SecretError(f"cannot read secret {directory / name}; check permissions and links") from None
 
     def _from_dirs(self, name: str) -> str | None:
         """The first `dir/<name>` that exists, across the secret directories."""
         for directory in self._secret_dirs:
-            path = directory / name
-            if path.is_file():
-                return self._read(path)
+            value = self._managed(directory, name)
+            if value is not None:
+                return value
         return None
 
     def _from_env(self, var: str) -> str | None:
@@ -125,7 +144,7 @@ class SecretResolver:
     def tokens(self) -> dict[str, str]:
         """Every `ref=value` bearer token, from env or a tokens file, by exact ref.
 
-        Environment wins per ref; the file is the fallback. A ref set in both is
+        A ref set in both the environment and the file is
         an error so a stale file cannot shadow a rotated env value silently.
         """
         merged = dict(self._tokens_from_file())
@@ -159,9 +178,10 @@ class SecretResolver:
         found: dict[str, str] = {}
         for directory in self._secret_dirs:
             path = directory / TOKENS_FILE
-            if not path.is_file():
+            content = self._managed(directory, TOKENS_FILE)
+            if content is None:
                 continue
-            for line_number, line in enumerate(self._read(path).splitlines(), start=1):
+            for line_number, line in enumerate(content.splitlines(), start=1):
                 stripped = line.strip()
                 if not stripped or stripped.startswith("#"):
                     continue
@@ -184,4 +204,6 @@ def _secret(origin: str, value: str) -> SecretStr:
     cleaned = value.strip()
     if not cleaned:
         raise SecretError(f"secret at {origin} is blank")
+    if not cleaned.isascii() or not cleaned.isprintable():
+        raise SecretError(f"secret at {origin} must be a single printable ASCII line")
     return SecretStr(cleaned)

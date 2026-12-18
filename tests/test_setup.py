@@ -2,6 +2,8 @@
 
 import io
 import json
+import os
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -188,3 +190,42 @@ def test_targeted_rotation_and_policy_reload(tmp_path: Path, monkeypatch: pytest
     assert setup.main(tmp_path, ["--rotate-key", "coder"]) == 0
     assert loaded(tmp_path).upstreams["coder"].plane_key.get_secret_value() == "replacement"
     assert {key for key, value in snapshot(tmp_path).items() if value != before[key]} == {Path(".secrets/coder")}
+
+
+def test_permissions_fail_closed_and_preserve_unmanaged_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def denied(*_: int) -> None:
+        raise PermissionError(KEY)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fchown", denied)
+        assert scripted(tmp_path, patch) == 1
+    assert not list(tmp_path.iterdir())
+    assert scripted(tmp_path, monkeypatch) == 0
+    store = tmp_path / ".secrets"
+    for path in (store, store / "default", store / "tokens", tmp_path / "config.json"):
+        info = path.stat()
+        assert stat.S_IMODE(info.st_mode) == (0o750 if path == store else 0o640)
+        assert (info.st_uid, info.st_gid) == (os.geteuid(), os.getegid())
+    extra = store / "unmanaged"
+    extra.write_text("private")
+    extra.chmod(0o600)
+    assert setup.main(tmp_path, ["--rotate-token", "client"]) == 0
+    assert stat.S_IMODE(extra.stat().st_mode) == 0o600
+    assert extra.read_text() == "private"
+    before = snapshot(tmp_path)
+    monkeypatch.setattr(os, "fchown", denied)
+    assert setup.main(tmp_path, ["--rotate-token", "client"]) == 1
+    assert snapshot(tmp_path) == before
+    output = capsys.readouterr()
+    assert KEY not in output.out + output.err
+
+
+def test_setup_refuses_linked_secret_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    target = tmp_path / "unrelated"
+    target.mkdir()
+    (tmp_path / ".secrets").symlink_to(target)
+    assert scripted(tmp_path, monkeypatch) == 1
+    assert setup.main(tmp_path, ["--rotate-token", "client"]) == 1
+    assert not list(target.iterdir())

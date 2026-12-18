@@ -2,5 +2,14 @@
 **
 !README.md
 !pyproject.toml
-!app/
 !app/**/*.py
+# Also exclude local Python files inside generated or private subtrees.
+**/.secrets*/**
+**/.plane-setup-*/**
+**/.git/**
+**/.venv/**
+**/__pycache__/**
+**/.env*
+**/*.bak*
+**/*.pem
+**/*.key

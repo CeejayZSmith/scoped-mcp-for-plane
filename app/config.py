@@ -250,7 +250,7 @@ class Upstream(BaseModel):
     never sees a reference.
     """
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
 
     plane_key: SecretStr = Field(exclude=True, repr=False)
     # The operator's gate: work may only be moved into a state named here.
@@ -407,7 +407,7 @@ class ConfigFile(BaseModel):
 class Settings(BaseModel):
     """Resolved configuration: the file's policy plus resolved secrets."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
 
     plane_base_url: Origin
     plane_host_header: HostHeader | None = None
@@ -418,7 +418,8 @@ class Settings(BaseModel):
     request_retries: int = Field(default=2, ge=0, le=10)
 
     upstreams: dict[NonBlank, Upstream] = Field(min_length=1)
-    tokens: dict[str, Token] = Field(min_length=1)
+    # Bearers are the dictionary keys, so masking the values would not suffice.
+    tokens: dict[str, Token] = Field(min_length=1, exclude=True, repr=False)
 
     @model_validator(mode="after")
     def _check(self) -> Settings:
@@ -548,7 +549,7 @@ def load_config_file(
         details = "; ".join(
             f"{'.'.join(str(part) for part in err['loc']) or 'config'}: {err['msg']}" for err in exc.errors()
         )
-        raise ConfigError(f"invalid {chosen}: {details}") from exc
+        raise ConfigError(f"invalid {chosen}: {details}") from None
 
 
 def load_settings(
@@ -565,4 +566,4 @@ def load_settings(
         details = "; ".join(
             f"{'.'.join(str(part) for part in err['loc']) or 'config'}: {err['msg']}" for err in exc.errors()
         )
-        raise ConfigError(f"invalid configuration: {details}") from exc
+        raise ConfigError(f"invalid configuration: {details}") from None

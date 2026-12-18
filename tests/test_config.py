@@ -302,3 +302,38 @@ def test_secrets_are_not_printed_by_repr(tmp_path: Path) -> None:
     assert token is not None
     assert "super-secret" not in repr(settings)
     assert "super-secret" not in repr(settings.upstream_for(token))
+    assert TOKEN not in repr(settings)
+    assert TOKEN not in settings.model_dump_json()
+    assert "super-secret" not in settings.model_dump_json()
+
+
+@pytest.mark.parametrize("ref", ["..", "../outside", "/outside", "nested/key", "bad\nname", "tokens"])
+def test_key_names_cannot_escape_or_read_bearers(tmp_path: Path, ref: str) -> None:
+    with pytest.raises(SecretError):
+        SecretResolver({}, secret_dirs=(tmp_path,)).plane_key(ref)
+
+
+def test_secret_files_cannot_redirect_reads(tmp_path: Path) -> None:
+    store = tmp_path / "secrets"
+    store.mkdir()
+    other = tmp_path / "other"
+    other.write_text(f"client={TOKEN}\n")
+    (store / "tokens").symlink_to(other)
+    (store / "key").hardlink_to(other)
+    reader = SecretResolver({}, secret_dirs=(store,))
+    with pytest.raises(SecretError):
+        reader.token("client")
+    with pytest.raises(SecretError):
+        reader.plane_key("key")
+
+
+def test_ambiguous_bearers_are_refused_without_values(tmp_path: Path) -> None:
+    data = minimal_config()
+    data["tokens"]["other"] = dict(data["tokens"]["open-webui"], token_ref="other", grant="maintainer")
+    env = {"PLANE_KEY__AGENT": "plane-secret", "MCP_TOKEN__open-webui": TOKEN, "MCP_TOKEN__other": TOKEN}
+    with pytest.raises(ConfigError, match="duplicate bearer") as caught:
+        load_settings(write_config(tmp_path, data), resolver=resolver(tmp_path, env))
+    assert TOKEN not in str(caught.value)
+    (tmp_path / "tokens").write_text(f"client={TOKEN}\nclient=another\n")
+    with pytest.raises(SecretError, match="duplicate token"):
+        SecretResolver({}, secret_dirs=(tmp_path,)).token("client")
