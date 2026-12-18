@@ -7,15 +7,14 @@ the MCP transport together.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Iterator
-from typing import Any
 
 import pytest
 from conftest import OWUI_TOKEN, PROJECT, settings
 from mcp import Client
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
+from mcp_http import initialize, tool_names
 from starlette.testclient import TestClient
 
 from app import auth
@@ -61,51 +60,6 @@ def client() -> Iterator[TestClient]:
         yield c
 
 
-def _initialize(client: TestClient, token: str) -> tuple[str, dict[str, str]]:
-    headers = {"authorization": f"Bearer {token}", "accept": "application/json, text/event-stream"}
-    response = client.post(
-        "/mcp",
-        headers=headers,
-        json={
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-11-25",
-                "capabilities": {},
-                "clientInfo": {"name": "test", "version": "1"},
-            },
-        },
-    )
-    assert response.status_code == 200, response.text
-    session_id = response.headers.get("mcp-session-id")
-    assert session_id
-    follow_up = {**headers, "mcp-session-id": session_id, "mcp-protocol-version": "2025-11-25"}
-    client.post("/mcp", headers=follow_up, json={"jsonrpc": "2.0", "method": "notifications/initialized"})
-    return session_id, follow_up
-
-
-def _tool_names(client: TestClient, headers: dict[str, str]) -> list[str]:
-    response = client.post(
-        "/mcp", headers=headers, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
-    )
-    assert response.status_code == 200, response.text
-    payload = _rpc_payload(response)
-    return [tool["name"] for tool in payload["result"]["tools"]]
-
-
-def _rpc_payload(response: Any) -> dict[str, Any]:
-    text = response.text
-    if response.headers.get("content-type", "").startswith("application/json"):
-        return dict(json.loads(text))
-    # Streamable HTTP answers as SSE: take the `data:` line.
-    for line in text.splitlines():
-        if line.startswith("data:"):
-            data = json.loads(line[5:].strip())
-            return dict(data)
-    raise AssertionError(f"no JSON-RPC payload in {text!r}")
-
-
 # --- ingress ------------------------------------------------------------------
 
 
@@ -141,7 +95,7 @@ def test_wrong_host_is_421(client: TestClient) -> None:
 
 
 def test_configured_host_is_accepted(client: TestClient) -> None:
-    session_id, _ = _initialize(client, OWUI_TOKEN)
+    session_id, _ = initialize(client, OWUI_TOKEN)
     assert session_id
 
 
@@ -217,18 +171,18 @@ async def test_in_memory_client_reaches_the_guarded_server() -> None:
 
 
 def test_the_delete_tool_is_listed_only_for_a_token_that_holds_it(client: TestClient) -> None:
-    _, headers = _initialize(client, OWUI_TOKEN)
-    assert "delete_work_item" in _tool_names(client, headers)
+    _, headers = initialize(client, OWUI_TOKEN)
+    assert "delete_work_item" in tool_names(client, headers)
 
-    _, agent_headers = _initialize(client, AGENT_TOKEN)
-    assert "delete_work_item" not in _tool_names(client, agent_headers)
+    _, agent_headers = initialize(client, AGENT_TOKEN)
+    assert "delete_work_item" not in tool_names(client, agent_headers)
 
 
 # --- session binding over the wire ----------------------------------------------
 
 
 def test_a_second_token_cannot_reuse_a_session(client: TestClient) -> None:
-    session_id, rw_headers = _initialize(client, OWUI_TOKEN)
+    session_id, rw_headers = initialize(client, OWUI_TOKEN)
     stolen = {**rw_headers, "authorization": f"Bearer {AGENT_TOKEN}"}
     response = client.post(
         "/mcp", headers=stolen, json={"jsonrpc": "2.0", "id": 9, "method": "tools/list", "params": {}}

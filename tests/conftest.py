@@ -15,6 +15,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
 from app.config import Settings, Token, Upstream
 
 PROJECT = "11111111-1111-4111-8111-111111111111"
@@ -35,6 +37,10 @@ AGENT_PERMISSIONS = ["project:list", "state:list", "work_item:list", "work_item:
 # purpose: a completed state also needs `state:set-completed` on the token.
 DEFAULT_STATES = ["Backlog", "Todo", "In Progress"]
 OPEN_STATES = ["*"]
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption("--plane-lab", action="store_true", help="Enable live tests on the disposable CE lab")
 
 
 def upstream(states: list[str] | None = None, *, key: str = "k-rw") -> Upstream:
