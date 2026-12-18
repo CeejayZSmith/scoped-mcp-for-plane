@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping, Set
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any, overload
@@ -232,7 +232,12 @@ class PlaneClient:
         return await self.list_all(PROJECT_MEMBERS.format(project_id=project_id))
 
     async def list_work_items(self, project_id: str) -> list[dict[str, Any]]:
-        return await self.list_all(WORK_ITEMS.format(project_id=project_id))
+        return [row async for row in self.iter_work_items(project_id)]
+
+    async def iter_work_items(self, project_id: str) -> AsyncIterator[dict[str, Any]]:
+        async for page in iter_pages(self._fetcher(WORK_ITEMS.format(project_id=project_id))):
+            for row in page:
+                yield row
 
     async def list_archived_work_items(self, project_id: str) -> list[dict[str, Any]]:
         try:
@@ -318,40 +323,51 @@ class PlaneClient:
 
     # --- module membership ---------------------------------------------------
 
-    async def list_module_work_items(self, project_id: str, module_id: str) -> list[dict[str, Any]]:
+    async def get_module(self, project_id: str, module_id: str) -> dict[str, Any]:
+        path = MODULES.format(project_id=project_id) + f"{module_id}/"
+        module = await self._request("GET", path, response_model=Module)
+        if module["id"] != module_id:
+            raise PlaneResponseError(0, "unexpected module payload: ID does not match the request")
+        return module
+
+    async def _iter_module_members(self, project_id: str, module_id: str) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+        """Deduplicate issue IDs even when distinct relation IDs refer to the same issue."""
         path = MODULE_ISSUES.format(project_id=project_id, module_id=module_id)
-        items = []
-        for row in await self.list_all(path):
-            if "issue" not in row:
-                items.append(row)
-            else:
+        seen: set[str] = set()
+        async for page in iter_pages(self._fetcher(path)):
+            for row in page:
                 issue_id = _module_work_item_id(row)
-                if issue_id is None:
-                    raise PlaneResponseError(0, "unexpected module membership payload: missing work item ID")
-                items.append(await self.get_work_item(project_id, issue_id))
-        return items
+                if issue_id not in seen:
+                    seen.add(issue_id)
+                    yield issue_id, row
 
-    async def list_module_work_item_ids(self, project_id: str, module_id: str) -> list[str]:
-        """The ids of the work items in a module: the membership relation.
+    async def iter_module_work_items(self, project_id: str, module_id: str) -> AsyncIterator[dict[str, Any]]:
+        async for issue_id, row in self._iter_module_members(project_id, module_id):
+            if "issue" in row:
+                row = await self.get_work_item(project_id, issue_id)
+                if row["id"] != issue_id:
+                    raise PlaneResponseError(0, "unexpected work item payload: ID does not match the request")
+            yield row
 
-        Plane's v1 `module-issues/` list has been seen returning two shapes:
+    async def list_module_work_items(self, project_id: str, module_id: str) -> list[dict[str, Any]]:
+        return [row async for row in self.iter_module_work_items(project_id, module_id)]
 
-        * a *relation* row: ``{"id": <relation id>, "module": ..., "issue": <id or object>}``
-          (the shape the add endpoint documents); and
-        * a *work item* row: ``{"id": <issue id>, "name": ..., ...}``
-          (the shape the list endpoint's own example shows).
-
-        Reading only ``issue`` returns an empty list on the second shape, which
-        makes a write that worked look like a write that failed (NOTES.md F10).
-        This accepts both: `issue` when present, else the row's own `id`.
-        """
-        path = MODULE_ISSUES.format(project_id=project_id, module_id=module_id)
+    async def list_module_work_item_ids(
+        self, project_id: str, module_id: str, *, wanted: Set[str] | None = None
+    ) -> list[str]:
+        """Read membership IDs without hydrating items; stop once all wanted IDs are found."""
+        remaining = set(wanted) if wanted is not None else None
+        if remaining is not None and not remaining:
+            return []
         ids = []
-        for row in await self.list_all(path):
-            issue_id = _module_work_item_id(row)
-            if issue_id is None:
-                raise PlaneResponseError(0, "unexpected module membership payload: missing work item ID")
-            ids.append(issue_id)
+        async for issue_id, _ in self._iter_module_members(project_id, module_id):
+            if remaining is None:
+                ids.append(issue_id)
+            elif issue_id in remaining:
+                ids.append(issue_id)
+                remaining.remove(issue_id)
+                if not remaining:
+                    break
         return ids
 
     async def add_work_item_to_module(self, project_id: str, module_id: str, issue_id: str) -> None:
@@ -404,8 +420,11 @@ def _decode_response(
     raise PlaneWriteUnconfirmed(response.status_code, reason)
 
 
-def _module_work_item_id(row: Mapping[str, Any]) -> str | None:
+def _module_work_item_id(row: Mapping[str, Any]) -> str:
+    # A relation row carries `issue` (ID or object); a work-item row uses `id`.
     issue = row.get("issue", row.get("id"))
     if isinstance(issue, dict):
         issue = issue.get("id")
-    return issue if isinstance(issue, str) and issue else None
+    if not isinstance(issue, str) or not issue.strip():
+        raise PlaneResponseError(0, "unexpected module membership payload: missing work item ID")
+    return issue

@@ -14,7 +14,7 @@ from pydantic import ValidationError
 
 from app.config import Settings, Token
 from app.plane.client import PlaneClient
-from app.plane.errors import PermissionDenied, StateNotFound
+from app.plane.errors import PermissionDenied, PlaneUpstreamError, StateNotFound
 from app.plane.schemas import LabelRef, MemberRef, Module, Project, StateGroup, StateRef, WorkItem
 
 
@@ -97,47 +97,59 @@ async def list_work_items(
     which is the authoritative membership list. `state_id` and `label_id` are
     applied client-side.
 
-    `limit` caps how many items are *returned*; paging still reads every page
-    Plane offers, because a client-side filter cannot stop early without risking
-    a missed match.
+    Paging stops after `limit` items pass the filters. Only those items are
+    enriched with membership.
     """
     settings.check_tool(token, "list_work_items", project_id)
+    if limit == 0:
+        return []
+    items = []
     async with _client(settings, token) as plane:
         if module_id is not None:
-            rows = await plane.list_module_work_items(project_id, module_id)
+            rows = plane.iter_module_work_items(project_id, module_id)
         else:
-            rows = await plane.list_work_items(project_id)
+            rows = plane.iter_work_items(project_id)
 
-        items = [WorkItem.model_validate(row) for row in rows]
+        async for row in rows:
+            item = WorkItem.model_validate(row)
+            if state_id is not None and item.state_id != state_id:
+                continue
+            if label_id is not None and label_id not in item.label_ids:
+                continue
+            items.append(item)
+            if limit is not None and len(items) == limit:
+                break
 
-        if state_id is not None:
-            items = [item for item in items if item.state_id == state_id]
-        if label_id is not None:
-            items = [item for item in items if label_id in item.label_ids]
-
+        if not items:
+            return []
         if module_id is not None:
             # The module's own list is the authoritative membership, so the
             # module is known without probing every other module.
             name = await _module_name(plane, project_id, module_id)
-            items = [item.with_modules([{"id": module_id, "name": name}]) for item in items]
-        else:
-            membership = await module_membership(plane, project_id)
-            items = [item.with_modules(membership.get(item.id, [])) for item in items]
-
-    if limit is not None and limit >= 0:
-        items = items[:limit]
-    return items
+            return [item.with_modules([{"id": module_id, "name": name}]) for item in items]
+        membership = await module_membership(plane, project_id, wanted={item.id for item in items})
+        return [item.with_modules(membership.get(item.id, [])) for item in items]
 
 
 async def _module_name(plane: PlaneClient, project_id: str, module_id: str) -> str:
+    try:
+        module = await plane.get_module(project_id, module_id)
+    except PlaneUpstreamError as exc:
+        if exc.status_code not in (404, 405):
+            raise
+    else:
+        return str(module.get("name", ""))
+
     for module in await plane.list_modules(project_id):
         if module["id"] == module_id:
             return str(module.get("name", ""))
     return ""
 
 
-async def module_membership(plane: PlaneClient, project_id: str) -> dict[str, list[dict[str, str]]]:
-    """Work item id → the modules it is in, across the whole project.
+async def module_membership(
+    plane: PlaneClient, project_id: str, *, wanted: set[str] | None = None
+) -> dict[str, list[dict[str, str]]]:
+    """Work item ID → modules, optionally restricted to the requested items.
 
     Plane does not return a work item's modules on the issue. Membership lives
     in each module's own relation, so it is read there (NOTES.md F10).
@@ -145,7 +157,7 @@ async def module_membership(plane: PlaneClient, project_id: str) -> dict[str, li
     by_item: dict[str, list[dict[str, str]]] = {}
     for module in await plane.list_modules(project_id):
         ref = {"id": module["id"], "name": str(module.get("name", ""))}
-        for issue_id in await plane.list_module_work_item_ids(project_id, module["id"]):
+        for issue_id in await plane.list_module_work_item_ids(project_id, module["id"], wanted=wanted):
             by_item.setdefault(issue_id, []).append(ref)
     return by_item
 
@@ -155,7 +167,7 @@ async def get_work_item(settings: Settings, token: Token, project_id: str, issue
     async with _client(settings, token) as plane:
         row = await plane.get_work_item(project_id, issue_id)
         item = WorkItem.model_validate(row)
-        membership = await module_membership(plane, project_id)
+        membership = await module_membership(plane, project_id, wanted={issue_id})
     return item.with_modules(membership.get(issue_id, []))
 
 

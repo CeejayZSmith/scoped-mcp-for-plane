@@ -98,6 +98,18 @@ async def test_follows_every_page() -> None:
     assert [row["id"] for row in rows] == ["a", "b", "c", "d"]
 
 
+async def test_overlapping_pages_keep_first_occurrence_in_order() -> None:
+    first = {"id": "b", "name": "first"}
+    rows = await collect(
+        [
+            envelope([{"id": "a"}, first], next_cursor="1", next_page_results=True),
+            envelope([], next_cursor="2", next_page_results=True),
+            envelope([{"id": "b", "name": "later"}, {"id": "c"}, {"id": "c"}]),
+        ]
+    )
+    assert rows == [{"id": "a"}, first, {"id": "c"}]
+
+
 async def test_cursor_is_passed_back() -> None:
     fetcher = Scripted(
         [
@@ -121,7 +133,16 @@ async def test_array_is_a_complete_collection(rows: list[dict[str, Any]]) -> Non
     assert await collect([rows]) == rows
 
 
-@pytest.mark.parametrize("payload", [None, {"message": "not a collection"}])
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None,
+        {"message": "not a collection"},
+        {"results": [], "next_page_results": "false"},
+        {"results": {"backlog": []}},
+        {"results": {"backlog": {"results": {"subgroup": {"results": [None]}}}}},
+    ],
+)
 async def test_invalid_collection_response_has_a_useful_error(payload: object) -> None:
     with pytest.raises(PaginationError, match="unexpected list response"):
         await collect([payload])

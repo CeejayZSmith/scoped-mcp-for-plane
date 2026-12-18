@@ -85,7 +85,10 @@ def page_rows(envelope: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 def pages_to_fetch(envelope: Mapping[str, Any]) -> bool:
     """Whether the envelope claims another page exists."""
-    return bool(envelope.get("next_page_results"))
+    more = envelope.get("next_page_results", False)
+    if not isinstance(more, bool):
+        raise PaginationError(0, "unexpected list response: expected a boolean `next_page_results`")
+    return more
 
 
 async def iter_pages(
@@ -106,43 +109,42 @@ async def iter_pages(
     per_page = min(per_page, PER_PAGE_MAX)
 
     query: dict[str, Any] = {**(params or {}), "per_page": per_page}
-    seen_cursors: set[str] = set()
+    initial_cursor = query.get("cursor")
+    seen_cursors = {initial_cursor} if isinstance(initial_cursor, str) else set()
     seen_ids: set[str] = set()
-    previous_cursor: str | None = None
 
     for _ in range(1, max_pages + 1):
         envelope = await fetch(query)
-        if isinstance(envelope, list):
-            yield _flatten(envelope)
-            return
-        if not isinstance(envelope, Mapping):
+        if isinstance(envelope, Mapping):
+            rows = page_rows(envelope)
+            more = pages_to_fetch(envelope)
+            cursor = envelope.get("next_cursor")
+        elif isinstance(envelope, list):
+            rows = _object_rows(envelope)
+            more, cursor = False, None
+        else:
             raise PaginationError(0, "unexpected list response: expected a JSON array or paginated object")
-        rows = page_rows(envelope)
 
-        # Some CE versions repeat the first page for every cursor. If a page
-        # adds nothing new by id, the rest of the list is a repeat: yield the
-        # rows we have not seen, then stop, rather than handing the caller
-        # duplicates.
-        ids = {str(row["id"]) for row in rows if row.get("id")}
-        if ids and ids <= seen_ids:
-            return
-        seen_ids |= ids
-        yield rows
+        unique_rows = []
+        for row in rows:
+            row_id = row.get("id")
+            if row_id:
+                key = str(row_id)
+                if key in seen_ids:
+                    continue
+                seen_ids.add(key)
+            unique_rows.append(row)
 
-        if not pages_to_fetch(envelope):
+        # Some CE versions repeat the first page for every cursor. An empty
+        # page is different: a new cursor may still lead to more records.
+        if rows and not unique_rows:
             return
+        yield unique_rows
 
-        cursor = envelope.get("next_cursor")
-        if not cursor or not isinstance(cursor, str):
-            # "more pages" claimed but no way to reach them.
-            return
-        if cursor == previous_cursor or cursor in seen_cursors:
-            # The server is handing back a cursor we already followed; this is
-            # the infinite-loop case F5 describes. Stop rather than spin.
+        if not more or not isinstance(cursor, str) or not cursor.strip() or cursor in seen_cursors:
             return
 
         seen_cursors.add(cursor)
-        previous_cursor = cursor
         query = {**query, "cursor": cursor}
     else:
         # Exhausted the page budget; treat it as a truncation, not a success.
