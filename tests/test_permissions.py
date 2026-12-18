@@ -198,7 +198,8 @@ async def test_an_editor_without_priority_may_still_rename(server: GuardedServer
         server, editor, "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "name": "renamed"}
     )
     assert not result.is_error, result.content
-    assert [request.method for request in plane.requests] == ["PATCH"]
+    # One PATCH; the module read-back that follows is a GET, not a write.
+    assert [request.method for request in plane.requests if request.method in ("POST", "PATCH")] == ["PATCH"]
 
 
 async def test_priority_needs_its_own_permission(server: GuardedServer, plane: Recorder) -> None:

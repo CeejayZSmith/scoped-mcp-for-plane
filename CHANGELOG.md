@@ -34,6 +34,10 @@ work item's module, so the failure was invisible from the client.
   invisible, which is the class of bug this change is about.
 - **`update_work_item` with only a `module_id`** is a valid update, not
   "nothing to update".
+- **The write response reflects retained modules**: an update that does not
+  mention the module (e.g. a state-only change) used to echo `modules: []`
+  because the PATCH response carries no module data. Every update now reads
+  membership back, so the response matches the stored state.
 
 ### Added
 

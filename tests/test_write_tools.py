@@ -483,6 +483,22 @@ async def test_update_with_only_a_module_is_not_nothing_to_update(server: Guarde
     assert not result.is_error, result.content
 
 
+async def test_a_state_only_update_still_reports_the_retained_module(server: GuardedServer, upstream: Upstream) -> None:
+    """An update that does not mention the module must not look like it removed it.
+
+    The PATCH response carries no module data; a response that echoes `modules: []`
+    for an item that is in a module is the same silent lie this finding is about.
+    """
+    upstream.membership[ISSUE] = {MODULE}
+    result = await call(
+        server, "maintainer", "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "state_id": STATE_TODO}
+    )
+    assert not result.is_error, result.content
+    assert result.structured_content is not None
+    assert result.structured_content["modules"] == [{"id": MODULE, "name": "Q4 Hardening"}]
+    assert upstream.membership[ISSUE] == {MODULE}
+
+
 async def test_a_module_assignment_plane_ignores_is_an_error(server: GuardedServer, upstream: Upstream) -> None:
     upstream.module_write_sticks = False
     result = await call(

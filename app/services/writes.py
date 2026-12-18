@@ -129,7 +129,10 @@ async def update_work_item(
         item = WorkItem.model_validate(row)
         if module_id is not None:
             await _assign_module(plane, project_id, module_id, issue_id)
-            item = await _attach_modules(plane, project_id, item)
+        # The PATCH response never carries module membership, and leaving it out
+        # of a state-only update made a retained module look removed. The write
+        # response is read back from the relation, the same as a read.
+        item = await _attach_modules(plane, project_id, item)
     _require_state_applied(item, body.state_id)
     _require_module_applied(item, module_id)
     return item
