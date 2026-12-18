@@ -5,9 +5,9 @@ restore one, and delete one. The write path is where the security model earns
 its keep:
 
 * the token must hold the write permission the service needs;
-* the project must be on the caller's allowlist;
-* a state may only be set if its group is not forbidden, and the group is read
-  from Plane rather than trusted from the caller.
+* the project must be on the caller's allowlist (or the token wildcards it);
+* a state may only be set if its name is in the upstream's `states` allowlist,
+  and the name is read from Plane rather than trusted from the caller.
 """
 
 from __future__ import annotations
@@ -63,7 +63,7 @@ async def create_work_item(
         },
     )
     if body.state_id is not None:
-        # Raises StateGroupForbidden / StateNotFound before anything is sent.
+        # Raises StateNotInAllowlist / StateNotFound before anything is sent.
         await reads.require_settable_state(settings, token, project_id, body.state_id)
     async with _client(settings, token) as plane:
         if module_id is not None:

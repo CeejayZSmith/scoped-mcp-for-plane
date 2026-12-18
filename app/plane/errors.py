@@ -21,8 +21,13 @@ class ProjectNotAllowed(PlaneConfigError):
     """The project is outside the caller's allowlist (or does not exist)."""
 
 
-class StateGroupForbidden(PlaneConfigError):
-    """The requested state belongs to a group the server refuses to set."""
+class StateNotInAllowlist(PlaneConfigError):
+    """The requested state exists, but the token's upstream does not list it.
+
+    Distinct from `StateGroupForbidden` (the old group denylist) and from
+    `StateNotFound`: the state is real, the operator just has not opened it to
+    that upstream. The message names what is allowed so a caller can adapt.
+    """
 
 
 class StateNotFound(PlaneConfigError):

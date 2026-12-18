@@ -21,11 +21,17 @@ def _client(settings: Settings, token: Token) -> PlaneClient:
 
 
 async def list_projects(settings: Settings, token: Token) -> list[Project]:
-    """Projects the token may see, intersected with the global allowlist."""
-    allowed = settings.allowed_projects_for(token)
+    """Projects the token may see.
+
+    A token with a wildcard project list sees everything its upstream key can
+    see; otherwise the list is narrowed to the token's own allowlist.
+    """
     async with _client(settings, token) as plane:
         rows = await plane.list_projects()
     projects = [Project.model_validate(row) for row in rows]
+    if token.allows_any_project:
+        return projects
+    allowed = settings.projects_for(token)
     # Never reveal a project outside the allowlist, even if Plane would list it.
     return [project for project in projects if project.id in allowed]
 
@@ -153,19 +159,28 @@ async def list_comments(settings: Settings, token: Token, project_id: str, issue
 
 
 async def require_settable_state(settings: Settings, token: Token, project_id: str, state_id: str) -> StateRef:
-    """Look up a state and enforce the forbidden-group gate.
+    """Look up a state and enforce the upstream's state allowlist.
 
     Read, but owned by the security rules: the write path must not be able to
     reach the state gate without going through here.
+
+    Two independent gates, unchanged in spirit from the group denylist they
+    replace:
+
+    1. the state's *name* must be in the upstream's `states` list (`"*"` allows
+       any), which is the operator's gate;
+    2. a `completed`-group state also needs `state:set-completed` on the token,
+       which is the capability gate.
+
+    State names are per project in Plane, and startup cannot know them, so a
+    name the allowlist does not cover is refused here with the allowed list in
+    the message.
     """
     states = await list_states(settings, token, project_id)
     upstream = settings.upstream_for(token)
     for state in states:
         if state.id == state_id:
-            # Two independent gates. The upstream list is the operator's safety
-            # net; `state:set-completed` is what lets one token cross it when the
-            # operator has opened the upstream to it.
-            settings.check_state_group(upstream, state.group)
+            settings.check_state(upstream, state.name)
             if state.group == "completed" and not token.can("state:set-completed"):
                 raise PermissionDenied(
                     f"state {state.name!r} completes work; this token does not hold 'state:set-completed'"
