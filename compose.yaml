@@ -1,0 +1,44 @@
+name: plane-mcp
+
+services:
+  plane-mcp:
+    build:
+      context: .
+    image: plane-mcp:0.1.0
+    container_name: plane-mcp
+    restart: unless-stopped
+    env_file: [.env]
+    # Hardening follows the reverse-proxy precedent (PLAN.md sections 7 and 9).
+    # read_only is safe here: the image writes nothing at runtime, dependencies
+    # live in /opt/venv, and PYTHONDONTWRITEBYTECODE=1 stops __pycache__ writes.
+    # Verified by running the app under a write-denying filesystem shim
+    # (NOTES.md F6). Only /tmp is writable.
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # No published ports. Reachable only from the two internal networks.
+    networks:
+      example-client-network:
+        ipv4_address: 192.0.2.52
+      proxy-plane:
+        ipv4_address: 192.0.2.20
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).status == 200 else 1)"
+      interval: 30s
+      timeout: 3s
+      start_period: 10s
+      retries: 3
+
+networks:
+  example-client-network:
+    external: true
+  proxy-plane:
+    external: true
