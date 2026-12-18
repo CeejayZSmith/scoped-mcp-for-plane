@@ -1,0 +1,208 @@
+"""Plane v1 REST client.
+
+Plain HTTP over `httpx2`; no SDK. Three rules hold here and nowhere else:
+
+* The `Host` header Plane's proxy routes on is added in exactly one place.
+* Endpoint paths are defined once, so switching `/issues/` to `/work-items/`
+  is a single-line change (PLAN.md section 4).
+* Every non-success response becomes a typed error from `app.plane.errors`.
+
+Nothing in this module knows about MCP, consumers, or allowlists. It is given a
+`Settings` and a Plane API key and does what it is told.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Mapping
+from typing import Any
+
+import httpx2
+
+from app.config import Settings
+from app.plane.errors import (
+    PlaneAuthError,
+    PlaneNotFound,
+    PlaneRateLimited,
+    PlaneUpstreamError,
+)
+from app.plane.pagination import PER_PAGE_DEFAULT, PageFetcher, iter_pages
+
+logger = logging.getLogger(__name__)
+
+# Paths, in one place. `/issues/` and `/work-items/` are aliases on v1.5.1;
+# `/issues/` is the older, more widely documented spelling (PLAN.md section 4).
+PROJECTS = "/projects/"
+MODULES = "/projects/{project_id}/modules/"
+STATES = "/projects/{project_id}/states/"
+LABELS = "/projects/{project_id}/labels/"
+WORK_ITEMS = "/projects/{project_id}/issues/"
+WORK_ITEM = "/projects/{project_id}/issues/{issue_id}/"
+COMMENTS = "/projects/{project_id}/issues/{issue_id}/comments/"
+
+# Status codes worth retrying: transient at the server or at the proxy.
+_RETRY_STATUS = frozenset({500, 502, 503, 504, 429})
+
+
+def _message_from(response: httpx2.Response) -> str:
+    try:
+        body = response.json()
+    except ValueError:
+        return response.text[:500] or f"HTTP {response.status_code}"
+    if isinstance(body, dict):
+        for key in ("error", "detail", "message"):
+            value = body.get(key)
+            if isinstance(value, str):
+                return value
+    return str(body)[:500]
+
+
+def classify_error(status_code: int, message: str) -> PlaneUpstreamError:
+    if status_code in (401, 403):
+        return PlaneAuthError(status_code, message)
+    if status_code == 404:
+        return PlaneNotFound(status_code, message)
+    if status_code == 429:
+        return PlaneRateLimited(status_code, message)
+    return PlaneUpstreamError(status_code, message)
+
+
+class PlaneClient:
+    """One client per request, bound to a single consumer's Plane key."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        api_key: str,
+        transport: httpx2.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._settings = settings
+        headers = {
+            # Required when addressing the proxy by container name; set here and
+            # nowhere else so it cannot drift (PLAN.md section 4).
+            "Host": settings.plane_host_header,
+            "X-API-Key": api_key,
+            "Accept": "application/json",
+        }
+        self._http = httpx2.AsyncClient(
+            base_url=settings.plane_base_url.rstrip("/"),
+            headers=headers,
+            timeout=settings.request_timeout_seconds,
+            transport=transport,
+        )
+
+    async def __aenter__(self) -> PlaneClient:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        await self._http.aclose()
+
+    def _url(self, path: str) -> str:
+        return f"{self._settings.api_prefix}{path}"
+
+    async def _request(self, method: str, path: str, **kwargs: Any) -> Any:
+        attempts = self._settings.request_retries + 1
+        last: PlaneUpstreamError | None = None
+        for attempt in range(attempts):
+            try:
+                response = await self._http.request(method, self._url(path), **kwargs)
+            except httpx2.HTTPError as exc:
+                last = PlaneUpstreamError(0, f"transport error: {exc}")
+                logger.warning("plane request failed (attempt %d/%d): %s", attempt + 1, attempts, exc)
+                if attempt + 1 < attempts:
+                    await asyncio.sleep(0.2 * (attempt + 1))
+                    continue
+                raise last from exc
+
+            if response.status_code < 400:
+                if response.status_code == 204 or not response.content:
+                    return None
+                return response.json()
+
+            error = classify_error(response.status_code, _message_from(response))
+            if response.status_code in _RETRY_STATUS and attempt + 1 < attempts:
+                retry_after = response.headers.get("retry-after")
+                try:
+                    delay = float(retry_after) if retry_after else 0.5 * (attempt + 1)
+                except ValueError:
+                    delay = 0.5 * (attempt + 1)
+                logger.warning(
+                    "plane returned %s, retrying in %.1fs (attempt %d/%d)",
+                    response.status_code,
+                    delay,
+                    attempt + 1,
+                    attempts,
+                )
+                await asyncio.sleep(delay)
+                last = error
+                continue
+            raise error
+        assert last is not None  # pragma: no cover - loop always raises or returns
+        raise last
+
+    # --- list endpoints ----------------------------------------------------
+
+    def _fetcher(self, path: str, params: Mapping[str, Any] | None = None) -> PageFetcher:
+        def fetch(query: Mapping[str, Any]) -> Any:
+            return self._request("GET", path, params=dict(query))
+
+        return fetch  # type: ignore[return-value]
+
+    async def list_all(self, path: str, *, params: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        async for page in iter_pages(self._fetcher(path), params=params, per_page=PER_PAGE_DEFAULT):
+            rows.extend(page)
+        return rows
+
+    async def list_projects(self) -> list[dict[str, Any]]:
+        return await self.list_all(PROJECTS)
+
+    async def list_modules(self, project_id: str) -> list[dict[str, Any]]:
+        return await self.list_all(MODULES.format(project_id=project_id))
+
+    async def list_states(self, project_id: str) -> list[dict[str, Any]]:
+        return await self.list_all(STATES.format(project_id=project_id))
+
+    async def list_labels(self, project_id: str) -> list[dict[str, Any]]:
+        return await self.list_all(LABELS.format(project_id=project_id))
+
+    async def list_work_items(self, project_id: str) -> list[dict[str, Any]]:
+        return await self.list_all(WORK_ITEMS.format(project_id=project_id))
+
+    async def list_comments(self, project_id: str, issue_id: str) -> list[dict[str, Any]]:
+        return await self.list_all(COMMENTS.format(project_id=project_id, issue_id=issue_id))
+
+    # --- single resources --------------------------------------------------
+
+    async def get_work_item(self, project_id: str, issue_id: str) -> dict[str, Any]:
+        result = await self._request("GET", WORK_ITEM.format(project_id=project_id, issue_id=issue_id))
+        if not isinstance(result, dict):
+            raise PlaneUpstreamError(0, "unexpected work item payload")
+        return result
+
+    # --- writes --------------------------------------------------------------
+
+    async def create_work_item(self, project_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        result = await self._request("POST", WORK_ITEMS.format(project_id=project_id), json=dict(body))
+        if not isinstance(result, dict):
+            raise PlaneUpstreamError(0, "unexpected create response")
+        return result
+
+    async def update_work_item(self, project_id: str, issue_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        result = await self._request(
+            "PATCH", WORK_ITEM.format(project_id=project_id, issue_id=issue_id), json=dict(body)
+        )
+        if not isinstance(result, dict):
+            raise PlaneUpstreamError(0, "unexpected update response")
+        return result
+
+    async def create_comment(self, project_id: str, issue_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        result = await self._request("POST", COMMENTS.format(project_id=project_id, issue_id=issue_id), json=dict(body))
+        if not isinstance(result, dict):
+            raise PlaneUpstreamError(0, "unexpected comment response")
+        return result

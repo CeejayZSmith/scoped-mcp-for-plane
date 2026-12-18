@@ -11,6 +11,7 @@ from typing import Any
 
 import httpx2
 import pytest
+from pydantic import ValidationError
 from starlette.types import Receive, Scope, Send
 
 from app import auth
@@ -72,24 +73,24 @@ def test_missing_consumers_aborts(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
 
 def test_empty_allowlist_is_not_everything() -> None:
-    with pytest.raises(Exception, match="plane_allowed_projects"):
+    with pytest.raises(ValidationError, match="plane_allowed_projects"):
         make_settings(plane_allowed_projects=[])
 
 
 def test_withdrawn_shared_key_is_rejected() -> None:
-    with pytest.raises(Exception, match="PLANE_API_KEY is not supported"):
+    with pytest.raises(ValidationError, match="PLANE_API_KEY is not supported"):
         make_settings(plane_api_key="a-shared-key")
 
 
 def test_short_bearer_token_is_rejected() -> None:
-    with pytest.raises(Exception, match="shorter than 32 characters"):
+    with pytest.raises(ValidationError, match="shorter than 32 characters"):
         make_settings(
             plane_consumers={"shorty": {"name": "x", "profile": "read-only", "plane_key": "k", "projects": [PROJECT]}}
         )
 
 
 def test_consumer_with_disjoint_projects_is_rejected() -> None:
-    with pytest.raises(Exception, match="intersection is empty"):
+    with pytest.raises(ValidationError, match="intersection is empty"):
         make_settings(
             plane_consumers={
                 OWUI_TOKEN: {
@@ -103,7 +104,7 @@ def test_consumer_with_disjoint_projects_is_rejected() -> None:
 
 
 def test_unknown_profile_is_rejected() -> None:
-    with pytest.raises(Exception, match="profile"):
+    with pytest.raises(ValidationError, match="profile"):
         make_settings(
             plane_consumers={OWUI_TOKEN: {"name": "x", "profile": "admin", "plane_key": "k", "projects": [PROJECT]}}
         )
