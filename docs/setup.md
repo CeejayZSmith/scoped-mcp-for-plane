@@ -17,6 +17,8 @@ docker compose exec plane-mcp python -m app.check
 Open `.secrets/tokens` privately. Give your MCP client only the value after
 `client=` as its bearer token. Use Streamable HTTP at `http://127.0.0.1:8000/mcp`.
 The setup container works offline after the build; `app.check` tests Plane access separately.
+See [runtime permissions](deployment.md#runtime-permissions) for existing
+installs, POSIX file modes and Docker user mapping.
 
 ## Optional presets
 

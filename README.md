@@ -25,6 +25,7 @@ Enter your Plane API origin, workspace slug, project UUID and API key.
 Accept `observer` for read-only access. Connect to `http://127.0.0.1:8000/mcp`
 with the bearer value after `client=` in `.secrets/tokens`.
 See [setup](docs/setup.md) for other grants, scripted setup and the three-role preset.
+Upgrading an existing installation? Check the [group and mount changes](docs/deployment.md#runtime-permissions) first.
 
 ## The model: tokens, not profiles
 
@@ -321,6 +322,7 @@ it is reviewed and listed.
 
 To run the working tree against real Plane CE, see the optional
 [disposable Plane lab and OpenCode setup](plane-lab/README.md).
+To check a committed revision on Docker, run the [isolated Compose smoke check](docs/deployment.md#host-verification).
 
 ---
 
