@@ -19,6 +19,9 @@ import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
+from mcp import Client  # noqa: E402
+
+from app import auth  # noqa: E402
 from app.mcp.server import TOOL_PERMISSIONS  # noqa: E402
 
 
@@ -54,17 +57,23 @@ def test_compose_uses_both_internal_networks() -> None:
 # The complete destructive surface of this server. Anything that deletes,
 # archives or purges must be named here or the build fails, so a new delete path
 # can never be added silently.
-DESTRUCTIVE_TOOLS: frozenset[str] = frozenset({"archive_work_item", "delete_work_item"})
-DESTRUCTIVE_FUNCTIONS: frozenset[str] = frozenset(
+#
+# This list is the review point for the whole feature: adding a new way to
+# destroy data means editing it, which never happens by accident in a diff.
+DESTRUCTIVE_PERMISSIONS: frozenset[str] = frozenset({"work_item:delete", "workitem:archive", "workitem:restore"})
+DESTRUCTIVE_TOOLS: frozenset[str] = frozenset({"delete_work_item", "archive_work_item", "restore_archived_work_item"})
+# (file, function or literal) pairs. Directory prefix is not part of the key,
+# so moving a module keeps the guarantee but the entry must still exist.
+DESTRUCTIVE_SURFACE: frozenset[str] = frozenset(
     {
-        "writes.py:delete_work_item",  # app/services/writes.py
+        "writes.py:delete_work_item",  # app/services/writes.py - permission + confirmation
         "writes.py:archive_work_item",  # app/services/writes.py
-        "client.py:delete_work_item",  # app/plane/client.py
+        "writes.py:restore_archived_work_item",  # app/services/writes.py
+        "client.py:delete_work_item",  # app/plane/client.py - one DELETE, one path
         "client.py:archive_work_item",  # app/plane/client.py
+        "client.py:restore_archived_work_item",  # app/plane/client.py - un-archive
         "auth.py: literal DELETE",  # MCP session teardown, not Plane
-        "writes.py: literal DELETE",  # app/mcp/tools/writes.py
-        "client.py:restore_archived_work_item",  # un-archive: a DELETE, not a removal
-        "writes.py:restore_archived_work_item",  # un-archive: a DELETE, not a removal
+        "writes.py: literal DELETE",  # app/mcp/tools/writes.py - nothing; tools call services
         "client.py: literal DELETE",  # app/plane/client.py
     }
 )
@@ -86,21 +95,44 @@ def test_no_delete_surface_exists_outside_the_allowlist() -> None:
                 offenders.append(f"{path.name}:attr {node.attr}")
             if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value == "DELETE":
                 offenders.append(f"{path.name}: literal DELETE")
-    unexpected = sorted(set(offenders) - DESTRUCTIVE_FUNCTIONS)
+    unexpected = sorted(set(offenders) - DESTRUCTIVE_SURFACE)
     assert unexpected == [], f"unexpected delete surface: {unexpected}"
 
 
 def test_the_destructive_tools_are_the_ones_we_allow() -> None:
     """The registered tool surface must not grow a destructive tool silently."""
-    destructive = [
-        name
-        for name, permission in TOOL_PERMISSIONS.items()
-        if permission in {"work_item:delete", "workitem:archive", "workitem:restore"}
-    ]
-    # A destructive permission may gate at most the one tool we expect.
-    assert {"delete_work_item", "archive_work_item"} <= set(destructive)
-    assert set(destructive) <= DESTRUCTIVE_TOOLS | {"restore_archived_work_item"}
-    assert DESTRUCTIVE_TOOLS <= set(TOOL_PERMISSIONS)
+    destructive = {name for name, permission in TOOL_PERMISSIONS.items() if permission in DESTRUCTIVE_PERMISSIONS}
+    assert destructive == DESTRUCTIVE_TOOLS
+
+
+def test_the_destructive_tools_are_marked_destructive() -> None:
+    """`tools/list` must tell a client that these remove data."""
+    import asyncio
+
+    from conftest import PROJECT, settings
+
+    from app.config import Token
+    from app.mcp.server import GuardedServer
+    from app.mcp.tools.registry import register_tools
+
+    s = GuardedServer("plane-mcp", settings=settings())
+    register_tools(s, settings())
+    reset = auth._current_token.set(Token.model_validate({"name": "t", "grant": "maintainer", "projects": [PROJECT]}))
+    try:
+
+        async def _tools() -> dict[str, Any]:
+            async with Client(s) as c:
+                return {tool.name: tool for tool in (await c.list_tools()).tools}
+
+        tools = asyncio.run(_tools())
+    finally:
+        auth._current_token.reset(reset)
+    for name in ("delete_work_item", "archive_work_item"):
+        annotations = tools[name].annotations
+        assert annotations is not None
+        assert annotations.destructive_hint is True, name
+    restore = tools["restore_archived_work_item"].annotations
+    assert restore is not None and restore.destructive_hint is False
 
 
 async def test_importing_the_app_writes_nothing_outside_tmp(monkeypatch: pytest.MonkeyPatch) -> None:
