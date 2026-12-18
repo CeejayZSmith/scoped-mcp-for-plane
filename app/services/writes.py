@@ -14,17 +14,25 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.config import Settings, Token
+from app.config import FIELD_PERMISSIONS, Settings, Token
 from app.plane.client import PlaneClient
 from app.plane.errors import (
     DeleteNotConfirmed,
     NothingToUpdate,
+    PermissionDenied,
     PlaneNotFound,
     PlaneUpstreamError,
     StateNotApplied,
 )
 from app.plane.schemas import CreateComment, CreateWorkItem, UpdateWorkItem, WorkItem
 from app.services import reads
+
+
+def _check_fields(token: Token, supplied: dict[str, bool]) -> None:
+    """Refuse a supplied field the token has no permission for, before any call."""
+    for field, permission in FIELD_PERMISSIONS.items():
+        if supplied.get(field) and not token.can(permission):
+            raise PermissionDenied(f"this token may not set {field!r}; it needs {permission!r}")
 
 
 def _client(settings: Settings, token: Token) -> PlaneClient:
@@ -34,6 +42,15 @@ def _client(settings: Settings, token: Token) -> PlaneClient:
 async def create_work_item(settings: Settings, token: Token, project_id: str, body: CreateWorkItem) -> WorkItem:
     settings.check_can(token, "work_item:create")
     settings.check_project(token, project_id)
+    _check_fields(
+        token,
+        {
+            "state_id": body.state_id is not None,
+            "priority": body.priority is not None,
+            "labels": body.labels is not None,
+            "module_id": body.module_id is not None,
+        },
+    )
     if body.state_id is not None:
         # Raises StateGroupForbidden / StateNotFound before anything is sent.
         await reads.require_settable_state(settings, token, project_id, body.state_id)
@@ -57,6 +74,15 @@ async def update_work_item(
 ) -> WorkItem:
     settings.check_can(token, "work_item:update")
     settings.check_project(token, project_id)
+    _check_fields(
+        token,
+        {
+            "state_id": body.state_id is not None,
+            "priority": body.priority is not None,
+            "labels": body.labels is not None,
+            "module_id": body.module_id is not None,
+        },
+    )
     if body.state_id is not None:
         await reads.require_settable_state(settings, token, project_id, body.state_id)
     payload = body.payload()

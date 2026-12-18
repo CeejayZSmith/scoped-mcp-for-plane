@@ -62,9 +62,10 @@ def register_write_tools(server: GuardedServer, settings: Settings) -> None:
     ) -> dict[str, Any]:
         """Create a work item in a project.
 
-        Filing directly into a completion state needs the completion permission
-        and an upstream that permits it; otherwise the server refuses and you
-        post a comment with evidence instead.
+        A state, priority, labels or a module each need their own permission.
+        Filing directly into a completion state additionally needs the
+        completion permission and an upstream that permits it; otherwise the
+        server refuses and you post a comment with evidence instead.
         """
         token = current_user()
         body = CreateWorkItem(

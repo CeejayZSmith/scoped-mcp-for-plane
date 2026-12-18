@@ -12,7 +12,7 @@ from typing import Any
 
 from app.config import Settings, Token
 from app.plane.client import ARCHIVED_WORK_ITEMS, MODULE_ISSUES, PlaneClient
-from app.plane.errors import StateGroupForbidden, StateNotFound
+from app.plane.errors import PermissionDenied, StateNotFound
 from app.plane.schemas import LabelRef, MemberRef, Module, Project, StateRef, WorkItem
 
 
@@ -129,9 +129,13 @@ async def require_settable_state(settings: Settings, token: Token, project_id: s
     upstream = settings.upstream_for(token)
     for state in states:
         if state.id == state_id:
-            if state.group in upstream.forbidden_state_groups:
-                raise StateGroupForbidden(
-                    f"state {state.name!r} is in group {state.group!r}, which this upstream refuses to set"
+            # Two independent gates. The upstream list is the operator's safety
+            # net; `state:set-completed` is what lets one token cross it when the
+            # operator has opened the upstream to it.
+            settings.check_state_group(upstream, state.group)
+            if state.group == "completed" and not token.can("state:set-completed"):
+                raise PermissionDenied(
+                    f"state {state.name!r} completes work; this token does not hold 'state:set-completed'"
                 )
             return state
     raise StateNotFound(f"no state {state_id!r} on project {project_id!r}")

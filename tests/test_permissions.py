@@ -6,12 +6,13 @@ tool it cannot see by name, and every refusal happens before Plane is asked.
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx2
 import pytest
-from conftest import ISSUE, PROJECT, STATE_TODO, settings
+from conftest import ISSUE, PROJECT, STATE_DONE, STATE_TODO, settings
 from mcp import Client
 
 from app import auth
@@ -28,10 +29,33 @@ class Recorder:
 
     async def handle(self, request: httpx2.Request) -> httpx2.Response:
         self.requests.append(request)
-        if request.url.path.endswith("/states/"):
-            return httpx2.Response(200, json={"results": [{"id": STATE_TODO, "name": "Todo", "group": "unstarted"}]})
+        path = request.url.path
+        if path.endswith("/states/"):
+            return httpx2.Response(
+                200,
+                json={
+                    "results": [
+                        {"id": STATE_TODO, "name": "Todo", "group": "unstarted"},
+                        {"id": STATE_DONE, "name": "Done", "group": "completed"},
+                    ]
+                },
+            )
         if request.method == "DELETE":
             return httpx2.Response(204)
+        if path.endswith("/archived-issues/") or path.endswith("/members/"):
+            return httpx2.Response(200, json={"results": [], "next_page_results": False})
+        if request.method in ("POST", "PATCH") or path.endswith(f"/issues/{ISSUE}/"):
+            # Echo the body, as Plane does: the write check reads state back.
+            sent = json.loads(request.content) if request.content else {}
+            state = sent.get("state_id")
+            body: dict[str, Any] = {"id": ISSUE, "name": sent.get("name", "x")}
+            if state is not None:
+                body["state"] = {
+                    "id": state,
+                    "name": "state",
+                    "group": "completed" if state == STATE_DONE else "unstarted",
+                }
+            return httpx2.Response(200, json=body)
         return httpx2.Response(200, json={"results": [], "next_page_results": False})
 
     def transport(self) -> httpx2.MockTransport:
@@ -54,9 +78,25 @@ def plane(monkeypatch: pytest.MonkeyPatch) -> Recorder:
 
 @pytest.fixture
 async def server() -> AsyncIterator[GuardedServer]:
-    s = GuardedServer("plane-mcp", settings=settings())
-    register_tools(s, settings())
+    # The default upstream forbids `completed`; the `review` upstream does not,
+    # which is how an operator opens completion to a specific token.
+    s = GuardedServer("plane-mcp", settings=reviewable_settings())
+    register_tools(s, reviewable_settings())
     yield s
+
+
+def reviewable_settings() -> Settings:
+    return settings(
+        plane_tokens={
+            "upstreams": {
+                "default": {"plane_key": "k-rw"},
+                "review": {"plane_key": "k-review", "forbidden_state_groups": []},
+            },
+            "tokens": {
+                "tok_maintainer_" + "a" * 32: {"name": "m", "grant": "maintainer", "projects": [PROJECT]},
+            },
+        }
+    )
 
 
 def token(**fields: Any) -> Token:
@@ -132,3 +172,71 @@ def test_every_registered_tool_has_exactly_one_permission() -> None:
     known = {permission for permissions in GRANTS.values() for permission in permissions}
     for name, permission in TOOL_PERMISSIONS.items():
         assert permission in known, f"{name} needs an unknown permission {permission}"
+
+
+# --- field-level update grants --------------------------------------------------
+#
+# A token may edit an item without being able to move it, label it, or change
+# its priority. Each field is checked separately, and a refused field means the
+# request is never sent.
+
+
+async def test_a_field_the_token_lacks_is_refused_before_plane(server: GuardedServer, plane: Recorder) -> None:
+    editor = token(permissions=["work_item:update"])
+    result = await call_as(
+        server, editor, "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "state_id": STATE_TODO}
+    )
+    assert result.is_error
+    assert "state_id" in (result.content[0].text or "")
+    assert "work_item:update:state" in (result.content[0].text or "")
+    assert plane.requests == []
+
+
+async def test_an_editor_without_priority_may_still_rename(server: GuardedServer, plane: Recorder) -> None:
+    editor = token(permissions=["work_item:update"])
+    result = await call_as(
+        server, editor, "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "name": "renamed"}
+    )
+    assert not result.is_error, result.content
+    assert [request.method for request in plane.requests] == ["PATCH"]
+
+
+async def test_priority_needs_its_own_permission(server: GuardedServer, plane: Recorder) -> None:
+    editor = token(permissions=["work_item:update"])
+    result = await call_as(
+        server, editor, "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "priority": "high"}
+    )
+    assert result.is_error
+    assert "work_item:update:priority" in (result.content[0].text or "")
+    assert plane.requests == []
+
+
+async def test_moving_to_done_needs_the_permission_and_the_upstream(server: GuardedServer, plane: Recorder) -> None:
+    """Two independent gates: `state:set-completed`, then the upstream's list."""
+    developer = token(grant="developer")
+    reviewer = token(grant="reviewer")
+    reviewer_opened = token(grant="reviewer", upstream="review")
+
+    # 1. A developer holds `work_item:update:state` but not `state:set-completed`.
+    refused = await call_as(
+        server, developer, "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "state_id": STATE_DONE}
+    )
+    assert refused.is_error
+    # The completion-capable reviewer is refused the same state by the upstream.
+    upstream_gate = await call_as(
+        server, reviewer, "update_work_item", {"project_id": PROJECT, "issue_id": ISSUE, "state_id": STATE_DONE}
+    )
+    assert upstream_gate.is_error
+    assert "forbidden on this upstream" in (upstream_gate.content[0].text or "")
+    # Reading the state to learn its group is expected; writing is not.
+    assert [request.method for request in plane.requests] == ["GET", "GET"]
+
+    # 2. The same state is not refused for a reviewer when the upstream permits it.
+    allowed = await call_as(
+        server,
+        reviewer_opened,
+        "update_work_item",
+        {"project_id": PROJECT, "issue_id": ISSUE, "state_id": STATE_DONE},
+    )
+    assert not allowed.is_error, allowed.content
+    assert [request.method for request in plane.requests].count("PATCH") == 1

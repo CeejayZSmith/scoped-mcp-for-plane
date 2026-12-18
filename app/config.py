@@ -113,13 +113,17 @@ _DEPENDS = {
     "work_item:assign": {"work_item:create", "work_item:update"},
 }
 
-# What a model refers to when a field is allowed but a field grant is missing.
-FIELD_PERMISSIONS = {
+# The permission each field argument needs on create and on update. Any field a
+# token lacks is refused *by name* rather than silently dropped, so a model can
+# read the refusal and adapt.
+FIELD_PERMISSIONS: dict[str, str] = {
+    "state_id": "work_item:update:state",
     "state": "work_item:update:state",
     "priority": "work_item:update:priority",
     "labels": "work_item:update:labels",
-    "module": "work_item:update:module",
-    "assignees": "work_item:assign",
+    "label_ids": "work_item:update:labels",
+    "module_id": "work_item:update:module",
+    "assignee_ids": "work_item:assign",
 }
 
 GRANTS: dict[str, frozenset[str]] = {
