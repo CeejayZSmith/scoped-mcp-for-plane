@@ -15,17 +15,22 @@ Two guarantees are structural rather than conventional:
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from mcp.server import MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 from mcp.types import Tool
 
 from app import DISPLAY_NAME, __version__
 from app.auth import current_token
 from app.config import Settings, Token
+from app.diagnostics import event, plane_outcome
+from app.permissions import READ_PERMISSIONS, may_use_tool
 from app.permissions import TOOL_PERMISSIONS as TOOL_PERMISSIONS
-from app.permissions import may_use_tool
+from app.plane.errors import PlaneError, PlaneUpstreamError
+
+logger = logging.getLogger(__name__)
 
 
 class GuardedServer(MCPServer):
@@ -54,15 +59,40 @@ class GuardedServer(MCPServer):
         ]
 
     async def call_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> Any:
+        token = current_token()
+        client = token.name if token else None
+        upstream = token.upstream_name if token else None
+        permission = TOOL_PERMISSIONS.get(name)
+        action = name if permission is not None else "unknown_tool"
         tool = next((item for item in await self.list_tools() if item.name == name), None)
         if tool is None:
+            logger.warning(event(action, "denied", client=client, upstream=upstream))
             raise ToolError(f"Tool {name!r} is not available to this token.")
         # SDK argument models ignore extras by default. Never silently discard
         # a misspelled filter or field and then execute a different operation.
         unknown = arguments.keys() - tool.input_schema.get("properties", {}).keys()
         if unknown:
+            logger.warning(event(action, "invalid_arguments", client=client, upstream=upstream))
             raise ToolError(f"Unknown arguments for {name}: {', '.join(sorted(unknown))}")
-        return await super().call_tool(name, arguments, context)
+        try:
+            result = await super().call_tool(name, arguments, context)
+        except UnexpectedToolError:
+            logger.error(event(action, "error", client=client, upstream=upstream))
+            raise
+        except ToolError as exc:
+            # The SDK wraps deliberate ToolErrors. run_service preserves the
+            # typed Plane failure one level below that wrapper.
+            error = exc.__cause__
+            if isinstance(error, ToolError):
+                error = error.__cause__
+            outcome = plane_outcome(error) if isinstance(error, PlaneError) else "invalid_arguments"
+            upstream_error = error if isinstance(error, PlaneUpstreamError) else getattr(error, "__cause__", None)
+            status = upstream_error.status_code if isinstance(upstream_error, PlaneUpstreamError) else 0
+            logger.warning(event(action, outcome, client=client, upstream=upstream, status=status))
+            raise
+        if permission not in READ_PERMISSIONS:
+            logger.info(event(action, "write_succeeded", client=client, upstream=upstream))
+        return result
 
 
 def may_use(token: Token, tool_name: str) -> bool:

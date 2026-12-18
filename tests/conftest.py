@@ -112,8 +112,14 @@ def mock_plane(monkeypatch: pytest.MonkeyPatch) -> MockPlane:
             response = handler(request)
             return response if isinstance(response, httpx2.Response) else await response
 
-        def factory(settings: Settings, *, api_key: str) -> PlaneClient:
-            return PlaneClient(settings, api_key=api_key, transport=httpx2.MockTransport(record))
+        def factory(settings: Settings, *, api_key: str, client_label: str, upstream_label: str) -> PlaneClient:
+            return PlaneClient(
+                settings,
+                api_key=api_key,
+                client_label=client_label,
+                upstream_label=upstream_label,
+                transport=httpx2.MockTransport(record),
+            )
 
         monkeypatch.setattr("app.services.upstream.PlaneClient", factory)
 

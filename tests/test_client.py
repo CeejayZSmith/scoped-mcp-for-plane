@@ -97,9 +97,9 @@ async def test_host_header_and_api_key_are_sent() -> None:
     assert request.headers["x-api-key"] == "plane-key-owui"
 
 
-@pytest.mark.parametrize("status", [200, 403, 503])
+@pytest.mark.parametrize(("status", "outcome"), [(200, "reachable"), (403, "plane_refused"), (503, "upstream_failure")])
 async def test_connection_check_is_bounded_and_redacts_failures(
-    status: int, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    status: int, outcome: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from app import check
 
@@ -113,8 +113,11 @@ async def test_connection_check_is_bounded_and_redacts_failures(
     assert request.url.params["per_page"] == "1"
     captured = capsys.readouterr()
     assert "private" not in captured.err + captured.out
-    if status != 200:
-        assert str(status) in captured.err
+    event = f"action=probe_projects outcome={outcome} upstream='default'"
+    if status == 200:
+        assert captured.out.strip() == event
+    else:
+        assert captured.err.strip() == f"{event} status={status}"
 
 
 async def test_path_uses_the_single_documented_spelling() -> None:

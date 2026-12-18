@@ -192,6 +192,10 @@ class Token(BaseModel):
     def allows_any_project(self) -> bool:
         return WILDCARD in self.projects
 
+    @property
+    def upstream_name(self) -> str:
+        return self.upstream or "default"
+
     def can(self, permission: str) -> bool:
         return permission in self.effective_permissions
 
@@ -334,7 +338,7 @@ class Settings(_ResolvedModel):
                 raise ValueError(f"token {entry.name!r} is shorter than 32 characters")
             if not bearer.isascii() or not bearer.isprintable() or " " in bearer:
                 raise ValueError(f"token {entry.name!r} must be printable ASCII without whitespace")
-            if (entry.upstream or "default") not in self.upstreams:
+            if entry.upstream_name not in self.upstreams:
                 raise ValueError(f"token {entry.name!r} references an undefined upstream")
 
     @property
@@ -343,7 +347,7 @@ class Settings(_ResolvedModel):
 
     def upstream_for(self, token: Token) -> Upstream:
         """Select the token's upstream from the settings loaded at startup."""
-        return self.upstreams[token.upstream or "default"]
+        return self.upstreams[token.upstream_name]
 
     def projects_for(self, token: Token) -> frozenset[str]:
         """The token's project allowlist, minus the wildcard sentinel."""

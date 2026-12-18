@@ -23,6 +23,7 @@ import httpx2
 from pydantic import ValidationError
 
 from app.config import Settings
+from app.diagnostics import event, plane_outcome
 from app.plane.errors import (
     ArchiveNotApplied,
     ArchiveUnavailable,
@@ -115,8 +116,16 @@ class PlaneClient:
         *,
         api_key: str,
         transport: httpx2.AsyncBaseTransport | None = None,
+        client_label: str | None = None,
+        upstream_label: str | None = None,
     ) -> None:
+        # Wire logging can include response headers and transport exception
+        # text. Keep it quiet even when the application's log level is DEBUG.
+        for name in ("httpx2", "httpcore2"):
+            logging.getLogger(name).setLevel(logging.WARNING)
         self._settings = settings
+        self._client_label = client_label
+        self._upstream_label = upstream_label
         headers = {"X-API-Key": api_key, "Accept": "application/json"}
         # Let the HTTP client derive Host (including nonstandard ports) unless
         # the operator explicitly selects a reverse proxy's virtual host.
@@ -199,7 +208,19 @@ class PlaneClient:
 
             if not retryable or attempt > retries or delay > wait_remaining:
                 raise error
-            logger.warning("plane request failed (status %d); retrying in %.1fs", error.status_code, delay)
+            logger.debug(
+                "%s attempt=%d delay_seconds=%.1f",
+                event(
+                    "plane_read",
+                    "retrying",
+                    client=self._client_label,
+                    upstream=self._upstream_label,
+                    status=error.status_code,
+                    reason=plane_outcome(error),
+                ),
+                attempt,
+                delay,
+            )
             await asyncio.sleep(delay)
             wait_remaining -= delay
             attempt += 1

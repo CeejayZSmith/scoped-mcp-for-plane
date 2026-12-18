@@ -6,7 +6,7 @@ from typing import Annotated
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field, ValidationError
 
-from app.plane.errors import PlaneError
+from app.plane.errors import PlaneError, PlaneResponseError
 from app.plane.schemas import ResourceId, StateRef, WorkItem
 
 ProjectId = Annotated[ResourceId, Field(description="Project UUID from list_projects")]
@@ -22,7 +22,8 @@ async def run_service[T](call: Awaitable[T], *, read: bool = False) -> T:
     except ValidationError:
         if not read:
             raise
-        raise ToolError("Plane returned an unexpected JSON payload for this read") from None
+    message = "Plane returned an unexpected JSON payload for this read"
+    raise ToolError(message) from PlaneResponseError(0, message)
 
 
 def summary_state(state: StateRef) -> dict[str, str]:

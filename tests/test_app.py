@@ -339,10 +339,12 @@ def test_clients_use_their_own_upstream_key_and_close_transports(monkeypatch: py
             self.closes += 1
             await super().aclose()
 
-    def factory(settings: Settings, *, api_key: str) -> PlaneClient:
+    def factory(settings: Settings, *, api_key: str, client_label: str, upstream_label: str) -> PlaneClient:
         transport = RecordingTransport()
         transports.append(transport)
-        return PlaneClient(settings, api_key=api_key, transport=transport)
+        return PlaneClient(
+            settings, api_key=api_key, transport=transport, client_label=client_label, upstream_label=upstream_label
+        )
 
     monkeypatch.setattr("app.services.upstream.PlaneClient", factory)
     with TestClient(create_app(config), base_url="http://scoped-mcp-for-plane") as client:

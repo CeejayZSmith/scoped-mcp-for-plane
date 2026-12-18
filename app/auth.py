@@ -23,6 +23,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.config import Settings, Token
+from app.diagnostics import event
 
 logger = logging.getLogger(__name__)
 
@@ -54,21 +55,38 @@ def _unauthorized(message: str) -> Response:
 
 
 def _omit_session_details(record: logging.LogRecord) -> bool:
-    # These two SDK transports interpolate session IDs, including untrusted
-    # request headers, in both informational messages and warnings.
-    if "session" not in record.getMessage().lower():
-        return True
+    # Transport logs can include session/event IDs, SSE payloads and exceptions.
     if record.levelno < logging.WARNING:
         return False
-    # Keep a diagnostic for rejections, capacity limits and crashed sessions.
-    record.msg = "MCP session error" if record.levelno >= logging.ERROR else "MCP session request rejected"
+    token = current_token()
+    record.msg = event(
+        "mcp_transport",
+        "error" if record.levelno >= logging.ERROR else "denied",
+        client=token.name if token else None,
+        upstream=token.upstream_name if token else None,
+    )
     record.args = ()
+    record.exc_info = record.exc_text = record.stack_info = None
     return True
 
 
+def _omit_tool_details(record: logging.LogRecord) -> bool:
+    # GuardedServer records the outcome. The SDK repeats tool names, error
+    # text and exception chains that may contain peer data.
+    return not isinstance(record.msg, str) or not record.msg.startswith("Tool %r ")
+
+
 def protect_transport_logs() -> None:
-    for name in ("mcp.server.streamable_http", "mcp.server.streamable_http_manager"):
+    for name in (
+        "mcp.server.streamable_http",
+        "mcp.server.streamable_http_manager",
+        "mcp.server.transport_security",
+        "mcp.server.runner",
+        "mcp.shared.jsonrpc_dispatcher",
+        "sse_starlette.sse",
+    ):
         logging.getLogger(name).addFilter(_omit_session_details)
+    logging.getLogger("mcp.server.mcpserver.server").addFilter(_omit_tool_details)
 
 
 class BearerAuthMiddleware:
@@ -91,16 +109,26 @@ class BearerAuthMiddleware:
         headers = Headers(scope=scope)
         bearer = _bearer_token(headers)
         if bearer is None:
+            logger.warning(event("authenticate", "denied", reason="missing_or_malformed_bearer"))
             await _unauthorized("Authentication required")(scope, receive, send)
             return
 
         token = self.settings.token_for(bearer)
         if token is None:
-            logger.warning("rejected unknown bearer token on %s %s", scope["method"], scope["path"])
+            logger.warning(event("authenticate", "denied", reason="unknown_bearer"))
             await _unauthorized("Authentication required")(scope, receive, send)
             return
 
         if len(headers.getlist("mcp-session-id")) > 1:
+            logger.warning(
+                event(
+                    "mcp_transport",
+                    "denied",
+                    client=token.name,
+                    upstream=token.upstream_name,
+                    reason="duplicate_session_header",
+                )
+            )
             await Response(status_code=400)(scope, receive, send)
             return
 

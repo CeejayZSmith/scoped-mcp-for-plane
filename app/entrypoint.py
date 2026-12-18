@@ -10,9 +10,11 @@ import logging
 
 from starlette.applications import Starlette
 
-from app import PACKAGE_NAME
 from app.config import ConfigError, Settings, load_settings
+from app.diagnostics import event
 from app.main import create_app
+
+logger = logging.getLogger(__name__)
 
 
 def _settings_or_exit() -> Settings:
@@ -21,7 +23,7 @@ def _settings_or_exit() -> Settings:
     except ConfigError as exc:
         # Log and re-raise: uvicorn exits non-zero, and the reason is visible.
         logging.basicConfig(level=logging.ERROR)
-        logging.getLogger(PACKAGE_NAME).critical("refusing to start: %s", exc)
+        logger.critical(event("startup", "invalid_config", reason=str(exc)))
         raise
 
 

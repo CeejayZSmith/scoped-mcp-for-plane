@@ -16,6 +16,7 @@ allowlist.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -29,8 +30,11 @@ from starlette.routing import Mount, Route
 from app import PACKAGE_NAME
 from app.auth import BearerAuthMiddleware, protect_transport_logs
 from app.config import Settings
+from app.diagnostics import event
 from app.mcp.server import GuardedServer
 from app.mcp.tools.registry import register_tools
+
+logger = logging.getLogger(__name__)
 
 
 def transport_security(settings: Settings) -> TransportSecuritySettings:
@@ -68,6 +72,7 @@ def create_app(settings: Settings, *, session_idle_timeout: float = 1800) -> Sta
         # Starlette runs the outer application's lifespan, so start the mounted
         # SDK app's session manager here.
         async with mcp.session_manager.run():
+            logger.info(event("startup", "started"))
             yield
 
     # Only the MCP mount sits behind bearer auth; /health must stay reachable
