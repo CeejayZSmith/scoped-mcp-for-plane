@@ -1,11 +1,19 @@
-name: plane-mcp
+name: scoped-mcp-for-plane
+
+x-application-image: &application-image
+  # pyproject.toml owns the version; the image build checks this tag against the wheel.
+  image: scoped-mcp-for-plane:${SCOPED_MCP_VERSION:-1.0.0}
+  build:
+    context: .
+    args:
+      VERSION: ${SCOPED_MCP_VERSION:-1.0.0}
+      SOURCE_REVISION: ${SOURCE_REVISION:-}
 
 services:
   setup:
     # One-shot offline installer and maintenance commands; see docs/setup.md.
     profiles: [setup]
-    build: .
-    image: plane-mcp:0.3.0
+    <<: *application-image
     entrypoint: ["python", "-m", "app.setup"]
     user: "0:10001"
     network_mode: none
@@ -21,10 +29,8 @@ services:
         bind:
           create_host_path: false
 
-  plane-mcp:
-    build:
-      context: .
-    image: plane-mcp:0.3.0
+  scoped-mcp-for-plane:
+    <<: *application-image
     restart: unless-stopped
     environment:
       # Path for the config file; everything else non-secret is inside it.

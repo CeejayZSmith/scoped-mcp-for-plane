@@ -1,3 +1,7 @@
-"""plane-mcp: an MCP server for Plane Community Edition."""
+"""Scoped MCP for Plane."""
 
-__version__ = "0.3.0"
+from importlib.metadata import version
+
+PACKAGE_NAME = "scoped-mcp-for-plane"
+DISPLAY_NAME = "Scoped MCP for Plane"
+__version__ = version(PACKAGE_NAME)

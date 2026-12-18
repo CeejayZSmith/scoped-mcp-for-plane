@@ -1,29 +1,44 @@
 # syntax=docker/dockerfile:1
 #
-# Two-stage build: the toolchain stays in the builder, the runtime image carries
+# The toolchain stays in the builder; the runtime image carries
 # only the application and its dependencies.
 #
-FROM python:3.14-slim AS builder
+FROM ghcr.io/astral-sh/uv:0.13.14@sha256:c27ad011934a5ce853963fef628d402706dac38f6621bf9ccdae416e8fb225e8 AS uv
+FROM python:3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e AS base
+FROM base AS builder
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1
+    UV_NO_CACHE=1 \
+    UV_PYTHON_DOWNLOADS=never
 
 WORKDIR /build
 
-# The source must be present before `pip install .` — the build backend has to
-# find the package.
-COPY pyproject.toml README.md ./
+COPY --from=uv /uv /bin/uv
+COPY pyproject.toml uv.lock README.md LICENCE ./
+RUN UV_PROJECT_ENVIRONMENT=/opt/build uv sync --locked --only-group build --no-build \
+    && UV_PROJECT_ENVIRONMENT=/opt/venv uv sync --locked --no-default-groups --no-install-project --no-build
+
 COPY app ./app
 
-RUN python -m venv /opt/venv \
-    && /opt/venv/bin/pip install --no-cache-dir . \
+ARG VERSION
+ARG SOURCE_REVISION
+RUN printf '%s\n' "$SOURCE_REVISION" | grep -Eq '^([0-9a-f]{40}|[0-9a-f]{64})$' \
+    || { echo "Set SOURCE_REVISION to the full Git commit SHA" >&2; exit 1; }
+RUN uv build --wheel --no-build-isolation --python /opt/build/bin/python \
+    && uv pip install --python /opt/venv/bin/python --no-deps dist/*.whl \
     && /opt/venv/bin/python -I -c "import app.entrypoint, app.setup, app.check" \
+    && test "$VERSION" = "$(/opt/venv/bin/python -I -c 'import app; print(app.__version__)')" \
     && find /opt/venv -name '__pycache__' -type d -prune -exec rm -rf {} +
 
+FROM base AS runtime
 
-FROM python:3.14-slim AS runtime
+ARG VERSION
+ARG SOURCE_REVISION
+LABEL org.opencontainers.image.title="Scoped MCP for Plane" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${SOURCE_REVISION}" \
+      org.opencontainers.image.licenses="MIT"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -39,7 +54,7 @@ WORKDIR /app
 USER 10001:10001
 
 # Exercise the installed package as the service user before tagging the image.
-RUN python -c "import app.entrypoint, app.setup, app.check"
+RUN python -I -c "import app.entrypoint, app.setup, app.check"
 
 EXPOSE 8000
 

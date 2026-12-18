@@ -7,6 +7,7 @@ the MCP transport together.
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from collections.abc import Iterator
@@ -21,7 +22,7 @@ from mcp.types import TextContent, ToolAnnotations
 from mcp_http import initialize, rpc, tool_names
 from starlette.testclient import TestClient
 
-from app import auth
+from app import __version__, auth
 from app.config import Settings, Token
 from app.main import build_mcp_app, create_app
 from app.mcp.server import GuardedServer, current_user
@@ -30,7 +31,7 @@ from app.plane.client import PlaneClient
 
 def app_settings() -> Settings:
     return settings(
-        plane_mcp_allowed_hosts=["plane-mcp", "plane-mcp:*"],
+        plane_mcp_allowed_hosts=["scoped-mcp-for-plane", "scoped-mcp-for-plane:*"],
     )
 
 
@@ -58,7 +59,7 @@ def _token(grant: str = "maintainer") -> Token:
 
 @pytest.fixture
 def client() -> Iterator[TestClient]:
-    with TestClient(create_app(app_settings()), base_url="http://plane-mcp") as c:
+    with TestClient(create_app(app_settings()), base_url="http://scoped-mcp-for-plane") as c:
         yield c
 
 
@@ -101,11 +102,48 @@ def test_configured_host_is_accepted(client: TestClient) -> None:
     assert session_id
 
 
-@pytest.mark.parametrize("host", ["localhost:8000", "127.0.0.1:8000", "plane-mcp:8000"])
+def test_legacy_host_can_still_be_configured() -> None:
+    config = settings(plane_mcp_allowed_hosts=["plane-mcp:8000"])
+    with TestClient(create_app(config), base_url="http://plane-mcp:8000") as client:
+        assert initialize(client, OWUI_TOKEN)[0]
+
+
+@pytest.mark.parametrize("protocol", ["2025-03-26", "2025-06-18", "2025-11-25"])
+def test_initialize_reports_project_identity(client: TestClient, protocol: str) -> None:
+    response = client.post(
+        "/mcp",
+        headers={"authorization": f"Bearer {OWUI_TOKEN}", "accept": "application/json, text/event-stream"},
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": protocol,
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "1"},
+            },
+        },
+    )
+    assert response.status_code == 200
+    assert response.headers["mcp-session-id"]
+    if response.headers["content-type"].startswith("application/json"):
+        payload = response.json()
+    else:
+        payload = json.loads(next(line[5:] for line in response.text.splitlines() if line.startswith("data:")))
+    result = payload["result"]
+    assert result["protocolVersion"] == protocol
+    assert result["serverInfo"] == {
+        "name": "scoped-mcp-for-plane",
+        "title": "Scoped MCP for Plane",
+        "version": __version__,
+    }
+
+
+@pytest.mark.parametrize("host", ["localhost:8000", "127.0.0.1:8000", "scoped-mcp-for-plane:8000"])
 def test_default_hosts_and_port(host: str) -> None:
     with TestClient(create_app(settings()), base_url=f"http://{host}") as client:
         assert initialize(client, OWUI_TOKEN)[0]
-        for wrong in ("plane-mcp:9999", "tenant.example.test", "unexpected.example.test"):
+        for wrong in ("scoped-mcp-for-plane:9999", "plane-mcp:8000", "tenant.example.test"):
             response = client.post(
                 "/mcp",
                 headers={"authorization": f"Bearer {OWUI_TOKEN}", "host": wrong},
@@ -118,7 +156,7 @@ def test_default_hosts_and_port(host: str) -> None:
 
 
 async def test_a_maintainer_sees_both_probe_tools() -> None:
-    server = GuardedServer("plane-mcp", settings=app_settings())
+    server = GuardedServer("scoped-mcp-for-plane", settings=app_settings())
     add_probe_tools(server)
     reset = auth._current_token.set(_token("maintainer"))
     try:
@@ -129,7 +167,7 @@ async def test_a_maintainer_sees_both_probe_tools() -> None:
 
 
 async def test_a_token_with_one_permission_sees_one_tool() -> None:
-    server = GuardedServer("plane-mcp", settings=app_settings())
+    server = GuardedServer("scoped-mcp-for-plane", settings=app_settings())
     add_probe_tools(server)
     consumer = Token.model_validate({"name": "lister", "permissions": ["project:list"], "projects": [PROJECT]})
     reset = auth._current_token.set(consumer)
@@ -142,7 +180,7 @@ async def test_a_token_with_one_permission_sees_one_tool() -> None:
 
 async def test_a_hidden_tool_cannot_be_called_by_name() -> None:
     """Hiding is not enough: a guessed tool name must still be refused."""
-    server = GuardedServer("plane-mcp", settings=app_settings())
+    server = GuardedServer("scoped-mcp-for-plane", settings=app_settings())
     add_probe_tools(server)
     token = Token.model_validate({"name": "lister", "grant": "observer", "projects": [PROJECT]})
     reset = auth._current_token.set(token)
@@ -154,7 +192,7 @@ async def test_a_hidden_tool_cannot_be_called_by_name() -> None:
 
 
 async def test_a_registered_tool_missing_from_the_permission_map_is_never_callable() -> None:
-    server = GuardedServer("plane-mcp", settings=app_settings())
+    server = GuardedServer("scoped-mcp-for-plane", settings=app_settings())
 
     @server.tool(annotations=ToolAnnotations(title="Unknown", read_only_hint=True))
     def surprise_tool() -> str:
@@ -172,7 +210,7 @@ async def test_a_registered_tool_missing_from_the_permission_map_is_never_callab
 
 async def test_in_memory_client_reaches_the_guarded_server() -> None:
     """The SDK's in-memory client, with identity set around each call."""
-    server = GuardedServer("plane-mcp", settings=app_settings())
+    server = GuardedServer("scoped-mcp-for-plane", settings=app_settings())
     add_probe_tools(server)
     reset = auth._current_token.set(_token("maintainer"))
     try:
@@ -274,7 +312,7 @@ def test_concurrent_clients_keep_their_scope(client: TestClient) -> None:
 @pytest.mark.parametrize("reject", [False, True], ids=["success", "upstream-error"])
 def test_clients_use_their_own_upstream_key_and_close_transports(monkeypatch: pytest.MonkeyPatch, reject: bool) -> None:
     config = settings(
-        plane_mcp_allowed_hosts=["plane-mcp"],
+        plane_mcp_allowed_hosts=["scoped-mcp-for-plane"],
         tokens={
             OWUI_TOKEN: token_entry("open-webui", grant="maintainer", upstream="webui"),
             AGENT_TOKEN: token_entry("agent", grant="maintainer", upstream="agent"),
@@ -307,7 +345,7 @@ def test_clients_use_their_own_upstream_key_and_close_transports(monkeypatch: py
         return PlaneClient(settings, api_key=api_key, transport=transport)
 
     monkeypatch.setattr("app.services.upstream.PlaneClient", factory)
-    with TestClient(create_app(config), base_url="http://plane-mcp") as client:
+    with TestClient(create_app(config), base_url="http://scoped-mcp-for-plane") as client:
         sessions = [
             (initialize(client, bearer)[1], key)
             for bearer, key in ((OWUI_TOKEN, "webui-key"), (AGENT_TOKEN, "agent-key"))
@@ -337,7 +375,7 @@ def test_refused_open_and_unknown_ids_do_not_consume_the_only_slot() -> None:
     config = app_settings()
     server, app = build_mcp_app(config, session_idle_timeout=1800)
     server.session_manager.max_sessions = 1
-    with TestClient(auth.BearerAuthMiddleware(app, settings=config), base_url="http://plane-mcp") as client:
+    with TestClient(auth.BearerAuthMiddleware(app, settings=config), base_url="http://scoped-mcp-for-plane") as client:
         headers = {"authorization": f"Bearer {OWUI_TOKEN}"}
         assert client.post("/mcp", headers={**headers, "host": "wrong.invalid"}, json={}).status_code == 421
         assert client.delete("/mcp", headers={**headers, "mcp-session-id": "unknown"}).status_code == 404
@@ -346,12 +384,14 @@ def test_refused_open_and_unknown_ids_do_not_consume_the_only_slot() -> None:
         assert client.delete("/mcp", headers=owner).status_code == 200
         _, other = initialize(client, AGENT_TOKEN)
         assert "create_work_item" not in tool_names(client, other)
-    with TestClient(create_app(config), base_url="http://plane-mcp") as restarted:
+    with TestClient(create_app(config), base_url="http://scoped-mcp-for-plane") as restarted:
         assert restarted.delete("/mcp", headers=other).status_code == 404
 
 
 def test_unknown_sessions_and_idle_expiry() -> None:
-    with TestClient(create_app(app_settings(), session_idle_timeout=0.1), base_url="http://plane-mcp") as client:
+    with TestClient(
+        create_app(app_settings(), session_idle_timeout=0.1), base_url="http://scoped-mcp-for-plane"
+    ) as client:
         _, headers = initialize(client, OWUI_TOKEN)
         for index in range(5):
             bad = {**headers, "mcp-session-id": f"unknown-{index}"}

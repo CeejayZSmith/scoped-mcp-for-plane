@@ -4,6 +4,14 @@ Dated record of decisions and changes. Newest first.
 
 ## Unreleased
 
+### Changed
+
+- Use Scoped MCP for Plane, with `scoped-mcp-for-plane` as the distribution,
+  image, Compose project and service, and MCP server name. See the
+  [migration and rollback guide](docs/deployment.md#migrating-a-pinned-deployment).
+- Build the 1.0.0 wheel and image with locked dependencies and label the
+  image with the source commit.
+
 ### Removed
 
 - The one-off legacy module backfill helper is retired for 1.0. See

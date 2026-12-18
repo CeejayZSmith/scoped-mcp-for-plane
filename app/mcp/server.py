@@ -21,6 +21,7 @@ from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import Tool
 
+from app import DISPLAY_NAME, __version__
 from app.auth import current_token
 from app.config import Settings, Token
 from app.permissions import TOOL_PERMISSIONS as TOOL_PERMISSIONS
@@ -36,7 +37,7 @@ class GuardedServer(MCPServer):
     """
 
     def __init__(self, name: str, *, settings: Settings) -> None:
-        super().__init__(name)
+        super().__init__(name, title=DISPLAY_NAME, version=__version__)
         # NOT `self.settings`: the SDK uses that name for its own transport options.
         self.app_settings = settings
 

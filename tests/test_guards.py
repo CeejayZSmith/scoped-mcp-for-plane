@@ -292,7 +292,7 @@ async def call_middleware(
     from starlette.testclient import TestClient
 
     wrapped = auth.BearerAuthMiddleware(app, settings=settings)
-    with TestClient(wrapped, base_url="http://plane-mcp") as client:
+    with TestClient(wrapped, base_url="http://scoped-mcp-for-plane") as client:
         return client.get("/mcp", headers=headers)
 
 

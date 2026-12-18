@@ -12,6 +12,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
+from app import DISPLAY_NAME, PACKAGE_NAME
 from app.config import GRANTS, ConfigError, ConfigFile, GrantName, PlaneConfig, parse_json
 from app.installation import SetupError, apply_policy, exclusive, publish, recover, require_empty, rotate
 from app.plane.schemas import ResourceId
@@ -120,11 +121,11 @@ def _run(root: Path, args: argparse.Namespace) -> None:
         )
         install(root, data, roles=args.roles, all_projects=args.all_projects)
         return
-    print("Validated update. Run docker compose up -d --force-recreate --wait plane-mcp")
+    print(f"Validated update. Run docker compose up -d --force-recreate --wait {PACKAGE_NAME}")
 
 
 def main(root: Path, argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=f"{DISPLAY_NAME}: {__doc__}")
     parser.add_argument("--roles", action="store_true", help="create the coder, reviewer and PM preset")
     parser.add_argument("--all-projects", action="store_true", help="explicitly opt in to every visible project")
     parser.add_argument("--json", action="store_true", help="read setup JSON from standard input")
@@ -161,7 +162,7 @@ def main(root: Path, argv: list[str] | None = None) -> int:
         return 1
     if not updating:
         print("Validated config.json. Copy only your client's value from .secrets/tokens into its Bearer field.")
-        print("Run docker compose up -d --wait plane-mcp, then connect at http://127.0.0.1:8000/mcp")
+        print(f"Run docker compose up -d --wait {PACKAGE_NAME}, then connect at http://127.0.0.1:8000/mcp")
     return 0
 
 

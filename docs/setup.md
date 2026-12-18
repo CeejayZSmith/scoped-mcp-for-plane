@@ -3,9 +3,10 @@
 Use Docker Compose 2.24.4+ in a fresh checkout. Run:
 
 ```sh
-docker compose run --rm --build setup
-docker compose up -d --wait plane-mcp
-docker compose exec plane-mcp python -m app.check
+SOURCE_REVISION="$(git rev-parse HEAD)" docker compose build scoped-mcp-for-plane
+docker compose run --rm setup
+docker compose up -d --wait scoped-mcp-for-plane
+docker compose exec scoped-mcp-for-plane python -m app.check
 ```
 
 - **Origin:** `https://api.plane.so` or your [self-hosted origin](deployment.md#plane-connection).
@@ -39,7 +40,8 @@ every project each Plane key can access. State permissions are independent.
 Feed JSON on stdin from a protected file outside the checkout or a secret manager:
 
 ```sh
-docker compose run --rm --build -T setup --json < /private/setup.json
+SOURCE_REVISION="$(git rev-parse HEAD)" docker compose build scoped-mcp-for-plane
+docker compose run --rm -T setup --json < /private/setup.json
 ```
 
 ```json
@@ -73,7 +75,7 @@ Plane key and affects everyone sharing it. `--apply-policy` takes a **complete**
 replacement policy, validates it against existing secrets and keeps those files.
 
 ```sh
-docker compose up -d --force-recreate --wait plane-mcp
+docker compose up -d --force-recreate --wait scoped-mcp-for-plane
 ```
 
 Check a retained client and confirm a replaced bearer gets HTTP 401.

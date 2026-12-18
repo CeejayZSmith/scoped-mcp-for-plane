@@ -1,7 +1,9 @@
 # Allow only inputs needed by the application Dockerfile.
 **
 !README.md
+!LICENCE
 !pyproject.toml
+!uv.lock
 # The classic builder prunes ignored directories unless an exception
 # starts with their literal path. A single !app/**/*.py loses subpackages.
 !app/*.py

@@ -54,6 +54,7 @@ def test_wizard_grant_and_scope(
         else:
             assert all(name.startswith(("list_", "get_")) for name in tools)
     output = capsys.readouterr()
+    assert "docker compose up -d --wait scoped-mcp-for-plane" in output.out
     for secret in (KEY, bearer):
         assert secret not in output.out + output.err + (tmp_path / "config.json").read_text()
 

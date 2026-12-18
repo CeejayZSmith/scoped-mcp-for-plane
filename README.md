@@ -1,4 +1,4 @@
-# plane-mcp
+# Scoped MCP for Plane
 
 An MCP server for **Plane Community Edition**. It gives LLM clients a scoped,
 auditable path to read and work on work items and comments. Every client
@@ -17,15 +17,16 @@ bearer); agent clients can attach with their own token.
 From a fresh checkout with Docker Compose 2.24.4 or newer:
 
 ```sh
-docker compose run --rm --build setup
-docker compose up -d --wait plane-mcp
+SOURCE_REVISION="$(git rev-parse HEAD)" docker compose build scoped-mcp-for-plane
+docker compose run --rm setup
+docker compose up -d --wait scoped-mcp-for-plane
 ```
 
 Enter your Plane API origin, workspace slug, project UUID and API key.
 Accept `observer` for read-only access. Connect to `http://127.0.0.1:8000/mcp`
 with the bearer value after `client=` in `.secrets/tokens`.
 See [setup](docs/setup.md) for other grants, scripted setup and the three-role preset.
-Upgrading? Check [permission names and runtime access](docs/deployment.md#migrating-a-pinned-deployment) first.
+Upgrading? See [migration and rollback](docs/deployment.md#migrating-a-pinned-deployment).
 
 ## The model: tokens, not profiles
 
@@ -173,7 +174,7 @@ be reviewed and versioned without leaking a Plane key or a bearer token, and
 ```json
 {
   "plane": { "url": "https://plane.example.com", "workspace_slug": "example" },
-  "mcp_allowed_hosts": ["plane-mcp:8000", "127.0.0.1:8000", "localhost:8000"],
+  "mcp_allowed_hosts": ["scoped-mcp-for-plane:8000", "127.0.0.1:8000", "localhost:8000"],
   "log_level": "INFO",
   "upstreams": {
     "default": { "plane_key_ref": "default", "states": ["Backlog", "Todo", "In Progress"] }
@@ -250,12 +251,12 @@ let the resolver find `.secrets/` in the working directory.
 ## Tokens: create, change, revoke
 
 Tokens live in `config.json` as *references*; the values live in the secrets
-store. Apply changes with `docker compose up -d --force-recreate --wait plane-mcp`.
+store. Apply changes with `docker compose up -d --force-recreate --wait scoped-mcp-for-plane`.
 
 **Create a token**
 
 ```bash
-docker compose exec plane-mcp python -c "import secrets; print(secrets.token_urlsafe(32))"
+docker compose exec scoped-mcp-for-plane python -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
 Add `token_ref: "<ref>"` under `tokens` with a `name`, one of
@@ -263,7 +264,7 @@ Add `token_ref: "<ref>"` under `tokens` with a `name`, one of
 (or set `MCP_TOKEN__<ref>`). Then:
 
 ```bash
-docker compose up -d --force-recreate plane-mcp
+docker compose up -d --force-recreate scoped-mcp-for-plane
 ```
 
 Give the value to the client (Open WebUI: MCP server settings; OpenCode: the
@@ -299,7 +300,7 @@ activity log. To attribute agents separately, give each agent its own upstream
 | Field | Value |
 |---|---|
 | Type | MCP (Streamable HTTP) |
-| URL | `http://plane-mcp:8000/mcp` |
+| URL | `http://scoped-mcp-for-plane:8000/mcp` |
 | Auth | Bearer — an MCP token from your secrets store |
 
 Open WebUI connects server-side, so it sends no `Origin` header and needs no CORS
@@ -311,18 +312,17 @@ configuration.
 
 ```bash
 uv sync --locked --extra dev
-uv run --extra dev ruff format --check .
-uv run --extra dev ruff check .
-uv run --extra dev mypy app
-uv run --extra dev pytest          # offline; no network or credentials needed
+uv run --locked --extra dev ruff format --check .
+uv run --locked --extra dev ruff check .
+uv run --locked --extra dev mypy app
+uv run --locked --extra dev pytest          # offline; no network or credentials needed
 ```
 
 The default suite runs offline against a mocked upstream. It covers the
 pagination hazards (a `next_page_results` that never ends, grouped results,
 ignored query parameters), every permission and refusal, the field gates, the
-delete confirmation, and the packaging guarantees. `tests/test_packaging.py`
-holds the destructive-surface allowlist: a new delete path fails the build until
-it is reviewed and listed.
+delete confirmation, and startup. Permission tests check the tool catalogue
+and the exact upstream mutations allowed for each tool.
 
 To run the working tree against real Plane CE, see the optional
 [disposable Plane lab and OpenCode setup](plane-lab/README.md).

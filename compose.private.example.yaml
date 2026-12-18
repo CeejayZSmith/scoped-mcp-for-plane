@@ -1,6 +1,6 @@
 # Merge after compose.yaml with Docker Compose >= 2.24.4.
 services:
-  plane-mcp:
+  scoped-mcp-for-plane:
     ports: !reset []
     networks: [clients, upstream]
 

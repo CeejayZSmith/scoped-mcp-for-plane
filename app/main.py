@@ -26,6 +26,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Mount, Route
 
+from app import PACKAGE_NAME
 from app.auth import BearerAuthMiddleware, protect_transport_logs
 from app.config import Settings
 from app.mcp.server import GuardedServer
@@ -49,7 +50,7 @@ async def health(request: Request) -> Response:
 
 def build_mcp_app(settings: Settings, *, session_idle_timeout: float) -> tuple[GuardedServer, Starlette]:
     """The MCP server object and its ASGI app, before auth is wrapped around it."""
-    mcp = GuardedServer("plane-mcp", settings=settings)
+    mcp = GuardedServer(PACKAGE_NAME, settings=settings)
     register_tools(mcp, settings)
     app = mcp.streamable_http_app(
         transport_security=transport_security(settings), session_idle_timeout=session_idle_timeout

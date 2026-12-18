@@ -90,7 +90,7 @@ def settings(**overrides: Any) -> Settings:
 
 
 def registered_server(config: Settings) -> GuardedServer:
-    server = GuardedServer("plane-mcp", settings=config)
+    server = GuardedServer("scoped-mcp-for-plane", settings=config)
     register_tools(server, config)
     return server
 

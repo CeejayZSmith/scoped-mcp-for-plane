@@ -10,6 +10,7 @@ import logging
 
 from starlette.applications import Starlette
 
+from app import PACKAGE_NAME
 from app.config import ConfigError, Settings, load_settings
 from app.main import create_app
 
@@ -20,7 +21,7 @@ def _settings_or_exit() -> Settings:
     except ConfigError as exc:
         # Log and re-raise: uvicorn exits non-zero, and the reason is visible.
         logging.basicConfig(level=logging.ERROR)
-        logging.getLogger("plane-mcp").critical("refusing to start: %s", exc)
+        logging.getLogger(PACKAGE_NAME).critical("refusing to start: %s", exc)
         raise
 
 

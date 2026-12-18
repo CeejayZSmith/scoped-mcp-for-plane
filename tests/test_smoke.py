@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import tomllib
+from importlib.metadata import distribution
 from pathlib import Path
 
 import pytest
@@ -9,8 +11,14 @@ import pytest
 import app
 
 
-def test_version_is_declared() -> None:
-    assert app.__version__ == "0.3.0"
+def test_distribution_identity() -> None:
+    root = Path(__file__).resolve().parents[1]
+    project = tomllib.loads((root / "pyproject.toml").read_text())["project"]
+    installed = distribution("scoped-mcp-for-plane")
+    assert installed.name == "scoped-mcp-for-plane"
+    assert installed.version == app.__version__ == project["version"]
+    assert installed.metadata["License-Expression"] == "MIT"
+    assert installed.metadata["License-File"] == "LICENCE"
 
 
 def test_startup_is_refused_with_no_config_and_no_secret(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
