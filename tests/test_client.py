@@ -1,7 +1,7 @@
 """Client tests against `httpx2.MockTransport`.
 
 These prove the wire format: the `Host` header Plane's proxy routes on, the
-per-consumer API key, the endpoint path chosen in one place, cursor continuation,
+per-upstream API key, the endpoint path chosen in one place, cursor continuation,
 retry behaviour and error mapping. No network.
 """
 
@@ -12,32 +12,22 @@ from typing import Any
 
 import httpx2
 import pytest
+from conftest import PROJECT
+from conftest import settings as base_settings
 from pydantic import ValidationError
 
-from app.config import ConsumerProfile, Settings
+from app.config import Settings, Token
 from app.plane.client import PROJECTS, WORK_ITEMS, PlaneClient
 from app.plane.errors import PlaneAuthError, PlaneNotFound, PlaneRateLimited, PlaneUpstreamError
 
-PROJECT = "11111111-1111-4111-8111-111111111111"
-TOKEN = "tok_owui_" + "a" * 40
-
 
 def settings(**overrides: Any) -> Settings:
-    kwargs: dict[str, Any] = {
-        "_env_file": None,
-        "plane_allowed_projects": [PROJECT],
-        "plane_consumers": {
-            TOKEN: {
-                "name": "open-webui",
-                "profile": "read-write",
-                "plane_key": "plane-key-owui",
-                "projects": [PROJECT],
-            }
-        },
-        "request_retries": 2,
-        **overrides,
+    """Client settings sharing the common token table, with a known key."""
+    table = {
+        "upstreams": {"default": {"plane_key": "plane-key-owui"}},
+        "tokens": {"tok_owui_" + "a" * 40: {"name": "open-webui", "grant": "maintainer", "projects": [PROJECT]}},
     }
-    return Settings(**kwargs)
+    return base_settings(plane_tokens=table, **{"request_retries": 2, **overrides})
 
 
 class Recorder(httpx2.AsyncBaseTransport):
@@ -222,9 +212,7 @@ async def test_create_comment_posts() -> None:
     assert recorder.requests[0].url.path.endswith(f"/projects/{PROJECT}/issues/i1/comments/")
 
 
-def test_consumer_profile_is_frozen() -> None:
-    consumer = ConsumerProfile.model_validate(
-        {"name": "x", "profile": "read-only", "plane_key": "k", "projects": [PROJECT]}
-    )
+def test_token_is_frozen() -> None:
+    token = Token.model_validate({"name": "x", "grant": "observer", "projects": [PROJECT]})
     with pytest.raises(ValidationError):
-        consumer.profile = "read-write"
+        token.grant = "maintainer"

@@ -12,55 +12,19 @@ from typing import Any
 
 import httpx2
 import pytest
+from conftest import ISSUE, OTHER_PROJECT, PROJECT, STATE_DONE, STATE_TODO, settings
 from mcp import Client
 
 from app import auth
-from app.config import ConsumerProfile, Settings
+from app.config import Settings, Token
 from app.mcp.server import GuardedServer
 from app.mcp.tools.registry import register_tools
 
-PROJECT = "11111111-1111-4111-8111-111111111111"
-OTHER_PROJECT = "aaaaaaaa-0000-0000-0000-000000000000"
-ISSUE = "66666666-6666-6666-6666-666666666666"
-STATE_TODO = "33333333-3333-3333-3333-333333333333"
-STATE_DONE = "44444444-4444-4444-4444-444444444444"
 
-RW_TOKEN = "tok_owui_" + "a" * 40
-RO_TOKEN = "tok_agent_" + "b" * 40
-
-
-def settings(**overrides: Any) -> Settings:
-    kwargs: dict[str, Any] = {
-        "_env_file": None,
-        "plane_allowed_projects": [PROJECT],
-        "plane_consumers": {
-            RW_TOKEN: {
-                "name": "open-webui",
-                "profile": "read-write",
-                "plane_key": "k-rw",
-                "projects": [PROJECT],
-            },
-            RO_TOKEN: {
-                "name": "readonly-agent",
-                "profile": "read-only",
-                "plane_key": "k-ro",
-                "projects": [PROJECT],
-            },
-        },
-    }
-    kwargs.update(overrides)
-    return Settings(**kwargs)
-
-
-def consumer(profile: str = "read-write", projects: list[str] | None = None) -> ConsumerProfile:
-    return ConsumerProfile.model_validate(
-        {
-            "name": "open-webui" if profile == "read-write" else "readonly-agent",
-            "profile": profile,
-            "plane_key": "k",
-            "projects": projects or [PROJECT],
-        }
-    )
+def consumer(profile: str = "read-write", projects: list[str] | None = None) -> Token:
+    """`read-write` is shorthand for the maintainer grant; `read-only` for an observer."""
+    grant = "maintainer" if profile == "read-write" else "observer"
+    return Token.model_validate({"name": "open-webui", "grant": grant, "projects": projects or [PROJECT]})
 
 
 STATES = [
@@ -137,7 +101,7 @@ async def server() -> AsyncIterator[GuardedServer]:
 
 
 def as_consumer(profile: str = "read-write") -> Any:
-    return auth._current_consumer.set(consumer(profile))
+    return auth._current_token.set(consumer(profile))
 
 
 async def call(server: GuardedServer, profile: str, name: str, args: dict[str, Any]) -> Any:
@@ -146,7 +110,7 @@ async def call(server: GuardedServer, profile: str, name: str, args: dict[str, A
         async with Client(server) as c:
             return await c.call_tool(name, args)
     finally:
-        auth._current_consumer.reset(token)
+        auth._current_token.reset(token)
 
 
 def wrote(upstream: Upstream) -> list[httpx2.Request]:
@@ -200,11 +164,13 @@ async def test_read_only_consumer_does_not_see_writers(server: GuardedServer) ->
         async with Client(server) as c:
             names = {tool.name for tool in (await c.list_tools()).tools}
     finally:
-        auth._current_consumer.reset(token)
+        auth._current_token.reset(token)
     assert names.isdisjoint({"create_work_item", "update_work_item", "create_comment"})
 
 
-async def test_read_only_consumer_cannot_call_a_writer_by_name(server: GuardedServer, upstream: Upstream) -> None:
+async def test_a_token_without_the_permission_cannot_call_a_writer_by_name(
+    server: GuardedServer, upstream: Upstream
+) -> None:
     result = await call(server, "read-only", "create_work_item", {"project_id": PROJECT, "name": "sneaky"})
     assert result.is_error
     assert "not available" in (result.content[0].text or "")
@@ -270,7 +236,7 @@ async def test_all_writers_are_marked_non_read_only(server: GuardedServer) -> No
         async with Client(server) as c:
             tools = {tool.name: tool for tool in (await c.list_tools()).tools}
     finally:
-        auth._current_consumer.reset(token)
+        auth._current_token.reset(token)
     for name in ("create_work_item", "update_work_item", "create_comment"):
         annotations = tools[name].annotations
         assert annotations is not None
@@ -278,9 +244,11 @@ async def test_all_writers_are_marked_non_read_only(server: GuardedServer) -> No
         assert annotations.destructive_hint is False
 
 
-def test_the_whole_surface_is_ten_tools() -> None:
-    """Read 7 + write 3, and nothing else."""
+def test_the_whole_surface_is_the_registered_tools() -> None:
+    """Every tool the server has, seen by the one token that holds everything."""
     from asyncio import run
+
+    from app.mcp.server import TOOL_PERMISSIONS
 
     s = GuardedServer("plane-mcp", settings=settings())
     register_tools(s, settings())
@@ -293,19 +261,21 @@ def test_the_whole_surface_is_ten_tools() -> None:
 
         names = run(_names())
     finally:
-        auth._current_consumer.reset(token)
-    assert names == {
-        "list_projects",
-        "list_modules",
-        "list_states",
-        "list_labels",
-        "list_work_items",
-        "get_work_item",
-        "list_comments",
-        "create_work_item",
-        "update_work_item",
-        "create_comment",
-    }
+        auth._current_token.reset(token)
+    assert names == set(TOOL_PERMISSIONS)
+
+
+async def test_the_delete_tool_is_marked_destructive(server: GuardedServer) -> None:
+    token = as_consumer("read-write")
+    try:
+        async with Client(server) as c:
+            tools = {tool.name: tool for tool in (await c.list_tools()).tools}
+    finally:
+        auth._current_token.reset(token)
+    annotations = tools["delete_work_item"].annotations
+    assert annotations is not None
+    assert annotations.read_only_hint is False
+    assert annotations.destructive_hint is True
 
 
 # --- the state actually reaches Plane -------------------------------------------

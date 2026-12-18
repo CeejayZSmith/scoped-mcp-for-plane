@@ -41,8 +41,16 @@ class StateNotApplied(PlaneError):
     """
 
 
+class DeleteNotConfirmed(PlaneError):
+    """Plane answered success to a delete, but the item is still readable."""
+
+
 class WriteNotAllowed(PlaneConfigError):
-    """The caller's consumer profile does not permit writes."""
+    """The caller asked for a write it is not permitted to make."""
+
+
+class PermissionDenied(PlaneConfigError):
+    """The caller's token does not hold the permission a call requires."""
 
 
 class PlaneUpstreamError(PlaneError):

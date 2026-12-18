@@ -19,6 +19,8 @@ import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
+from app.mcp.server import TOOL_PERMISSIONS  # noqa: E402
+
 
 def test_dockerfile_installs_source_before_pip_install() -> None:
     """PLAN.md section 7: copying only pyproject.toml first fails the build."""
@@ -49,22 +51,56 @@ def test_compose_uses_both_internal_networks() -> None:
     assert "external: true" in text
 
 
-def test_no_delete_route_exists_anywhere_in_the_source() -> None:
-    """The structural guarantee: no delete/archive surface is even defined."""
-    forbidden_calls = {"delete", "destroy", "archive"}
+# The complete destructive surface of this server. Anything that deletes,
+# archives or purges must be named here or the build fails, so a new delete path
+# can never be added silently.
+DESTRUCTIVE_TOOLS: frozenset[str] = frozenset({"archive_work_item", "delete_work_item"})
+DESTRUCTIVE_FUNCTIONS: frozenset[str] = frozenset(
+    {
+        "writes.py:delete_work_item",  # app/services/writes.py
+        "writes.py:archive_work_item",  # app/services/writes.py
+        "client.py:delete_work_item",  # app/plane/client.py
+        "client.py:archive_work_item",  # app/plane/client.py
+        "auth.py: literal DELETE",  # MCP session teardown, not Plane
+        "writes.py: literal DELETE",  # app/mcp/tools/writes.py
+        "client.py:restore_archived_work_item",  # un-archive: a DELETE, not a removal
+        "writes.py:restore_archived_work_item",  # un-archive: a DELETE, not a removal
+        "client.py: literal DELETE",  # app/plane/client.py
+    }
+)
+
+
+def test_no_delete_surface_exists_outside_the_allowlist() -> None:
+    """Every destructive function or HTTP verb must be one we know about."""
+    # "archived" is a Plane list name, not an action: only an archiving verb counts.
+    forbidden_words = ("delete", "destroy", "archive", "purge", "trash")
     offenders: list[str] = []
     for path in (ROOT / "app").rglob("*.py"):
         tree = ast.parse(path.read_text(), filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-                if any(word in node.name for word in forbidden_calls):
+                name = node.name
+                if any(word in name for word in forbidden_words) and not name.startswith(("list_", "get_")):
                     offenders.append(f"{path.name}:{node.name}")
             if isinstance(node, ast.Attribute) and node.attr in {"delete", "destroy"}:
                 offenders.append(f"{path.name}:attr {node.attr}")
-            if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                if node.value in {"DELETE", "delete"} and path.name != "auth.py":
-                    offenders.append(f"{path.name}: literal {node.value}")
-    assert offenders == [], f"unexpected delete surface: {offenders}"
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value == "DELETE":
+                offenders.append(f"{path.name}: literal DELETE")
+    unexpected = sorted(set(offenders) - DESTRUCTIVE_FUNCTIONS)
+    assert unexpected == [], f"unexpected delete surface: {unexpected}"
+
+
+def test_the_destructive_tools_are_the_ones_we_allow() -> None:
+    """The registered tool surface must not grow a destructive tool silently."""
+    destructive = [
+        name
+        for name, permission in TOOL_PERMISSIONS.items()
+        if permission in {"work_item:delete", "workitem:archive", "workitem:restore"}
+    ]
+    # A destructive permission may gate at most the one tool we expect.
+    assert {"delete_work_item", "archive_work_item"} <= set(destructive)
+    assert set(destructive) <= DESTRUCTIVE_TOOLS | {"restore_archived_work_item"}
+    assert DESTRUCTIVE_TOOLS <= set(TOOL_PERMISSIONS)
 
 
 async def test_importing_the_app_writes_nothing_outside_tmp(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -87,16 +123,13 @@ async def test_importing_the_app_writes_nothing_outside_tmp(monkeypatch: pytest.
     from app.config import Settings
     from app.main import create_app
 
+    project = "11111111-1111-4111-8111-111111111111"
     kwargs: dict[str, Any] = {
         "_env_file": None,
-        "plane_allowed_projects": ["11111111-1111-4111-8111-111111111111"],
-        "plane_consumers": {
-            "tok_" + "a" * 40: {
-                "name": "owui",
-                "profile": "read-write",
-                "plane_key": "k",
-                "projects": ["11111111-1111-4111-8111-111111111111"],
-            }
+        "plane_allowed_projects": [project],
+        "plane_tokens": {
+            "upstreams": {"default": {"plane_key": "k"}},
+            "tokens": {"tok_" + "a" * 40: {"name": "owui", "grant": "maintainer", "projects": [project]}},
         },
     }
     settings = Settings(**kwargs)

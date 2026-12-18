@@ -12,55 +12,13 @@ from typing import Any
 
 import httpx2
 import pytest
+from conftest import LABEL_OPS, MODULE, OTHER_PROJECT, PROJECT, STATE_DONE, STATE_TODO, settings
 from mcp import Client
 
 from app import auth
-from app.config import ConsumerProfile, Settings
+from app.config import Settings, Token
 from app.mcp.server import GuardedServer
 from app.mcp.tools.registry import register_tools
-
-PROJECT = "11111111-1111-4111-8111-111111111111"
-OTHER_PROJECT = "aaaaaaaa-0000-0000-0000-000000000000"
-MODULE = "22222222-2222-2222-2222-222222222222"
-STATE_TODO = "33333333-3333-3333-3333-333333333333"
-STATE_DONE = "44444444-4444-4444-4444-444444444444"
-LABEL_OPS = "55555555-5555-5555-5555-555555555555"
-
-RW_TOKEN = "tok_owui_" + "a" * 40
-RO_TOKEN = "tok_agent_" + "b" * 40
-
-
-def settings() -> Settings:
-    kwargs: dict[str, Any] = {
-        "_env_file": None,
-        "plane_allowed_projects": [PROJECT],
-        "plane_consumers": {
-            RW_TOKEN: {
-                "name": "open-webui",
-                "profile": "read-write",
-                "plane_key": "k-rw",
-                "projects": [PROJECT],
-            },
-            RO_TOKEN: {
-                "name": "readonly-agent",
-                "profile": "read-only",
-                "plane_key": "k-ro",
-                "projects": [PROJECT],
-            },
-        },
-    }
-    return Settings(**kwargs)
-
-
-def consumer(profile: str = "read-write") -> ConsumerProfile:
-    return ConsumerProfile.model_validate(
-        {
-            "name": "open-webui" if profile == "read-write" else "readonly-agent",
-            "profile": profile,
-            "plane_key": "k",
-            "projects": [PROJECT],
-        }
-    )
 
 
 def page(rows: list[dict[str, Any]], *, cursor: str | None = None, more: bool = False) -> dict[str, Any]:
@@ -117,12 +75,14 @@ async def server() -> AsyncIterator[GuardedServer]:
     yield s
 
 
-def as_consumer(profile: str = "read-write") -> Any:
-    return auth._current_consumer.set(consumer(profile))
+def as_token(grant: str = "maintainer", **overrides: Any) -> Any:
+    fields: dict[str, Any] = {"name": "test", "grant": grant, "projects": [PROJECT]}
+    fields.update(overrides)
+    return auth._current_token.set(Token.model_validate(fields))
 
 
 def reset(token: Any) -> None:
-    auth._current_consumer.reset(token)
+    auth._current_token.reset(token)
 
 
 WORK_ITEM = {
@@ -147,7 +107,7 @@ async def test_list_projects_is_intersected_with_the_allowlist(server: GuardedSe
             )
         }
     )
-    token = as_consumer()
+    token = as_token()
     try:
         async with Client(server) as c:
             result = await c.call_tool("list_projects", {})
@@ -160,7 +120,7 @@ async def test_list_projects_is_intersected_with_the_allowlist(server: GuardedSe
 
 async def test_list_projects_refuses_a_project_outside_the_allowlist(server: GuardedServer, patched: Any) -> None:
     upstream = patched({("GET", f"/api/v1/workspaces/example/projects/{OTHER_PROJECT}/modules/"): page([])})
-    token = as_consumer()
+    token = as_token()
     try:
         async with Client(server) as c:
             result = await c.call_tool("list_modules", {"project_id": OTHER_PROJECT})
@@ -182,7 +142,7 @@ async def test_list_work_items_paginates_across_pages(server: GuardedServer, pat
         return page([first], cursor="100:1:0", more=True)
 
     patched({("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/issues/"): handler})
-    token = as_consumer()
+    token = as_token()
     try:
         async with Client(server) as c:
             result = await c.call_tool("list_work_items", {"project_id": PROJECT})
@@ -199,7 +159,7 @@ async def test_list_work_items_filters_state_client_side(server: GuardedServer, 
         "state": {"id": STATE_DONE, "name": "Done", "group": "completed"},
     }
     patched({("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/issues/"): page([WORK_ITEM, other])})
-    token = as_consumer()
+    token = as_token()
     try:
         async with Client(server) as c:
             result = await c.call_tool("list_work_items", {"project_id": PROJECT, "state_id": STATE_DONE})
@@ -213,7 +173,7 @@ async def test_list_work_items_filters_module_through_module_endpoint(server: Gu
     upstream = patched(
         {("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/modules/{MODULE}/module-issues/"): page([WORK_ITEM])}
     )
-    token = as_consumer()
+    token = as_token()
     try:
         async with Client(server) as c:
             result = await c.call_tool("list_work_items", {"project_id": PROJECT, "module_id": MODULE})
@@ -228,7 +188,7 @@ async def test_list_work_items_filters_module_through_module_endpoint(server: Gu
 async def test_list_work_items_limit_caps_results(server: GuardedServer, patched: Any) -> None:
     rows = [{**WORK_ITEM, "id": f"{i}" * 8 + "-0000-0000-0000-000000000000"} for i in range(1, 4)]
     patched({("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/issues/"): page(rows)})
-    token = as_consumer()
+    token = as_token()
     try:
         async with Client(server) as c:
             result = await c.call_tool("list_work_items", {"project_id": PROJECT, "limit": 2})
@@ -241,7 +201,7 @@ async def test_list_work_items_limit_caps_results(server: GuardedServer, patched
 async def test_get_work_item_returns_description(server: GuardedServer, patched: Any) -> None:
     issue = WORK_ITEM["id"]
     patched({("GET", f"/api/v1/workspaces/example/projects/{PROJECT}/issues/{issue}/"): WORK_ITEM})
-    token = as_consumer()
+    token = as_token()
     try:
         async with Client(server) as c:
             result = await c.call_tool("get_work_item", {"project_id": PROJECT, "issue_id": issue})
@@ -260,7 +220,7 @@ async def test_list_comments(server: GuardedServer, patched: Any) -> None:
             )
         }
     )
-    token = as_consumer()
+    token = as_token()
     try:
         async with Client(server) as c:
             result = await c.call_tool("list_comments", {"project_id": PROJECT, "issue_id": issue})
@@ -270,8 +230,8 @@ async def test_list_comments(server: GuardedServer, patched: Any) -> None:
     assert result.structured_content["result"][0]["actor_id"] == "user-1"
 
 
-async def test_all_read_tools_are_marked_read_only(server: GuardedServer) -> None:
-    token = as_consumer("read-only")
+async def test_observers_see_only_the_readers(server: GuardedServer) -> None:
+    token = as_token("observer")
     try:
         async with Client(server) as c:
             tools = (await c.list_tools()).tools
@@ -282,7 +242,9 @@ async def test_all_read_tools_are_marked_read_only(server: GuardedServer) -> Non
         "list_modules",
         "list_states",
         "list_labels",
+        "list_members",
         "list_work_items",
+        "list_archived_work_items",
         "get_work_item",
         "list_comments",
     }

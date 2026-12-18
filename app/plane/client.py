@@ -7,7 +7,7 @@ Plain HTTP over `httpx2`; no SDK. Three rules hold here and nowhere else:
   is a single-line change (PLAN.md section 4).
 * Every non-success response becomes a typed error from `app.plane.errors`.
 
-Nothing in this module knows about MCP, consumers, or allowlists. It is given a
+Nothing in this module knows about MCP, tokens, or allowlists. It is given a
 `Settings` and a Plane API key and does what it is told.
 """
 
@@ -40,8 +40,14 @@ LABELS = "/projects/{project_id}/labels/"
 WORK_ITEMS = "/projects/{project_id}/issues/"
 WORK_ITEM = "/projects/{project_id}/issues/{issue_id}/"
 COMMENTS = "/projects/{project_id}/issues/{issue_id}/comments/"
+# Archiving and unarchiving one work item: POST / DELETE on the same path.
+ARCHIVE = "/projects/{project_id}/issues/{issue_id}/archive/"
 # Module membership: the authoritative list of work items in a module.
 MODULE_ISSUES = "/projects/{project_id}/modules/{module_id}/module-issues/"
+# People who may be assigned work in a project.
+PROJECT_MEMBERS = "/projects/{project_id}/members/"
+# Archived items are their own collection; they are absent from the normal list.
+ARCHIVED_WORK_ITEMS = "/projects/{project_id}/archived-issues/"
 
 # Status codes worth retrying: transient at the server or at the proxy.
 _RETRY_STATUS = frozenset({500, 502, 503, 504, 429})
@@ -71,7 +77,7 @@ def classify_error(status_code: int, message: str) -> PlaneUpstreamError:
 
 
 class PlaneClient:
-    """One client per request, bound to a single consumer's Plane key."""
+    """One client per request, bound to a single token's Plane key."""
 
     def __init__(
         self,
@@ -173,6 +179,9 @@ class PlaneClient:
     async def list_labels(self, project_id: str) -> list[dict[str, Any]]:
         return await self.list_all(LABELS.format(project_id=project_id))
 
+    async def list_members(self, project_id: str) -> list[dict[str, Any]]:
+        return await self.list_all(PROJECT_MEMBERS.format(project_id=project_id))
+
     async def list_work_items(self, project_id: str) -> list[dict[str, Any]]:
         return await self.list_all(WORK_ITEMS.format(project_id=project_id))
 
@@ -208,3 +217,24 @@ class PlaneClient:
         if not isinstance(result, dict):
             raise PlaneUpstreamError(0, "unexpected comment response")
         return result
+
+    async def archive_work_item(self, project_id: str, issue_id: str) -> dict[str, Any]:
+        """Archive a work item. CE refuses items not in completed/cancelled."""
+        path = ARCHIVE.format(project_id=project_id, issue_id=issue_id)
+        await self._request("POST", path)
+        return await self.get_work_item(project_id, issue_id)
+
+    async def restore_archived_work_item(self, project_id: str, issue_id: str) -> dict[str, Any]:
+        """Unarchive a work item."""
+        path = ARCHIVE.format(project_id=project_id, issue_id=issue_id)
+        await self._request("DELETE", path)
+        return await self.get_work_item(project_id, issue_id)
+
+    async def delete_work_item(self, project_id: str, issue_id: str) -> None:
+        """Delete a work item.
+
+        CE answers 204 and a later read answers 404. The caller re-reads to
+        confirm the item is gone rather than trusting the status alone
+        (NOTES.md, F8).
+        """
+        await self._request("DELETE", WORK_ITEM.format(project_id=project_id, issue_id=issue_id))

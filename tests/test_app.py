@@ -12,6 +12,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
+from conftest import OWUI_TOKEN, PROJECT, settings
 from mcp import Client
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
@@ -19,43 +20,24 @@ from starlette.testclient import TestClient
 
 from app import auth
 from app.auth import SessionOwners
-from app.config import ConsumerProfile, Settings
+from app.config import Settings, Token
 from app.main import create_app
 from app.mcp.server import GuardedServer, current_user
 
-PROJECT = "11111111-1111-4111-8111-111111111111"
-RW_TOKEN = "tok_owui_" + "a" * 40
-RO_TOKEN = "tok_agent_" + "b" * 40
+AGENT_TOKEN = "tok_agent_" + "b" * 40
 
 
-def settings() -> Settings:
-    kwargs: dict[str, Any] = {
-        "_env_file": None,
-        "plane_allowed_projects": [PROJECT],
-        "plane_consumers": {
-            RW_TOKEN: {
-                "name": "open-webui",
-                "profile": "read-write",
-                "plane_key": "k-owui",
-                "projects": [PROJECT],
-            },
-            RO_TOKEN: {
-                "name": "readonly-agent",
-                "profile": "read-only",
-                "plane_key": "k-agent",
-                "projects": [PROJECT],
-            },
-        },
-        "plane_mcp_allowed_hosts": ["plane-mcp", "plane-mcp:*"],
-    }
-    return Settings(**kwargs)
+def app_settings() -> Settings:
+    return settings(
+        plane_mcp_allowed_hosts=["plane-mcp", "plane-mcp:*"],
+    )
 
 
 def add_probe_tools(server: GuardedServer) -> None:
     """Two tools standing in for the real read/write handlers."""
 
     @server.tool(annotations=ToolAnnotations(title="Read probe", read_only_hint=True))
-    def read_probe() -> str:
+    def list_projects() -> str:
         """A read-only probe."""
         return f"read by {current_user().name}"
 
@@ -64,14 +46,18 @@ def add_probe_tools(server: GuardedServer) -> None:
             title="Write probe", read_only_hint=False, destructive_hint=False, idempotent_hint=False
         )
     )
-    def write_probe() -> str:
+    def create_work_item() -> str:
         """A write probe."""
         return f"write by {current_user().name}"
 
 
+def _token(grant: str = "maintainer") -> Token:
+    return Token.model_validate({"name": "test", "grant": grant, "projects": [PROJECT]})
+
+
 @pytest.fixture
 def client() -> Iterator[TestClient]:
-    with TestClient(create_app(settings()), base_url="http://plane-mcp") as c:
+    with TestClient(create_app(app_settings()), base_url="http://plane-mcp") as c:
         yield c
 
 
@@ -148,93 +134,102 @@ def test_wrong_host_is_421(client: TestClient) -> None:
     """The SDK's Host allowlist rejects anything but the configured names."""
     response = client.post(
         "/mcp",
-        headers={"authorization": f"Bearer {RW_TOKEN}", "host": "evil.example.com"},
+        headers={"authorization": f"Bearer {OWUI_TOKEN}", "host": "evil.example.com"},
         json={"jsonrpc": "2.0", "id": 1, "method": "initialize"},
     )
     assert response.status_code == 421
 
 
 def test_configured_host_is_accepted(client: TestClient) -> None:
-    session_id, _ = _initialize(client, RW_TOKEN)
+    session_id, _ = _initialize(client, OWUI_TOKEN)
     assert session_id
 
 
 # --- tool surface ---------------------------------------------------------------
 
 
-async def test_read_write_consumer_sees_both_probe_tools() -> None:
-    server = GuardedServer("plane-mcp", settings=settings())
+async def test_a_maintainer_sees_both_probe_tools() -> None:
+    server = GuardedServer("plane-mcp", settings=app_settings())
     add_probe_tools(server)
-    consumer = ConsumerProfile.model_validate(
-        {"name": "open-webui", "profile": "read-write", "plane_key": "k", "projects": [PROJECT]}
-    )
-    token = auth._current_consumer.set(consumer)
+    reset = auth._current_token.set(_token("maintainer"))
     try:
         tools = await server.list_tools()
     finally:
-        auth._current_consumer.reset(token)
-    assert {tool.name for tool in tools} == {"read_probe", "write_probe"}
+        auth._current_token.reset(reset)
+    assert {tool.name for tool in tools} == {"list_projects", "create_work_item"}
 
 
-async def test_read_only_consumer_sees_only_read_tools() -> None:
-    server = GuardedServer("plane-mcp", settings=settings())
+async def test_a_token_with_one_permission_sees_one_tool() -> None:
+    server = GuardedServer("plane-mcp", settings=app_settings())
     add_probe_tools(server)
-    consumer = ConsumerProfile.model_validate(
-        {"name": "readonly-agent", "profile": "read-only", "plane_key": "k", "projects": [PROJECT]}
-    )
-    token = auth._current_consumer.set(consumer)
+    consumer = Token.model_validate({"name": "lister", "permissions": ["project:list"], "projects": [PROJECT]})
+    reset = auth._current_token.set(consumer)
     try:
         tools = await server.list_tools()
     finally:
-        auth._current_consumer.reset(token)
-    assert {tool.name for tool in tools} == {"read_probe"}
+        auth._current_token.reset(reset)
+    assert {tool.name for tool in tools} == {"list_projects"}
 
 
-async def test_read_only_consumer_cannot_call_a_hidden_writer() -> None:
+async def test_a_hidden_tool_cannot_be_called_by_name() -> None:
     """Hiding is not enough: a guessed tool name must still be refused."""
-    server = GuardedServer("plane-mcp", settings=settings())
+    server = GuardedServer("plane-mcp", settings=app_settings())
     add_probe_tools(server)
-    consumer = ConsumerProfile.model_validate(
-        {"name": "readonly-agent", "profile": "read-only", "plane_key": "k", "projects": [PROJECT]}
-    )
-    token = auth._current_consumer.set(consumer)
+    token = Token.model_validate({"name": "lister", "grant": "observer", "projects": [PROJECT]})
+    reset = auth._current_token.set(token)
     try:
-        with pytest.raises(ToolError, match="not available to this consumer"):
-            await server.call_tool("write_probe", {})
+        with pytest.raises(ToolError, match="not available to this token"):
+            await server.call_tool("create_work_item", {})
     finally:
-        auth._current_consumer.reset(token)
+        auth._current_token.reset(reset)
+
+
+async def test_a_tool_outside_the_registry_is_never_callable() -> None:
+    server = GuardedServer("plane-mcp", settings=app_settings())
+
+    @server.tool(annotations=ToolAnnotations(title="Unknown", read_only_hint=True))
+    def surprise_tool() -> str:
+        """A tool with no entry in TOOL_PERMISSIONS."""
+        return "should not run"
+
+    reset = auth._current_token.set(_token("maintainer"))
+    try:
+        assert await server.list_tools() == []
+        with pytest.raises(ToolError):
+            await server.call_tool("surprise_tool", {})
+    finally:
+        auth._current_token.reset(reset)
 
 
 async def test_in_memory_client_reaches_the_guarded_server() -> None:
     """The SDK's in-memory client, with identity set around each call."""
-    server = GuardedServer("plane-mcp", settings=settings())
+    server = GuardedServer("plane-mcp", settings=app_settings())
     add_probe_tools(server)
-    consumer = ConsumerProfile.model_validate(
-        {"name": "open-webui", "profile": "read-write", "plane_key": "k", "projects": [PROJECT]}
-    )
-    token = auth._current_consumer.set(consumer)
+    reset = auth._current_token.set(_token("maintainer"))
     try:
         async with Client(server) as c:
             names = [tool.name for tool in (await c.list_tools()).tools]
-            result = await c.call_tool("read_probe", {})
+            result = await c.call_tool("list_projects", {})
     finally:
-        auth._current_consumer.reset(token)
-    assert set(names) == {"read_probe", "write_probe"}
-    assert "read by open-webui" in result.content[0].text  # type: ignore[union-attr]
+        auth._current_token.reset(reset)
+    assert set(names) == {"list_projects", "create_work_item"}
+    assert "read by test" in result.content[0].text  # type: ignore[union-attr]
 
 
-def test_no_delete_tool_can_be_listed(client: TestClient) -> None:
-    _, headers = _initialize(client, RW_TOKEN)
-    names = _tool_names(client, headers)
-    assert not any(name.startswith(("delete", "archive")) for name in names)
+def test_the_delete_tool_is_listed_only_for_a_token_that_holds_it(client: TestClient) -> None:
+    _, headers = _initialize(client, OWUI_TOKEN)
+    assert "delete_work_item" in _tool_names(client, headers)
+
+    _, agent_headers = _initialize(client, AGENT_TOKEN)
+    assert "delete_work_item" not in _tool_names(client, agent_headers)
 
 
 # --- session binding over the wire ----------------------------------------------
 
 
-def test_a_second_consumer_cannot_reuse_a_session(client: TestClient) -> None:
-    session_id, rw_headers = _initialize(client, RW_TOKEN)
-    stolen = {**rw_headers, "authorization": f"Bearer {RO_TOKEN}"}
+def test_a_second_token_cannot_reuse_a_session(client: TestClient) -> None:
+    session_id, rw_headers = _initialize(client, OWUI_TOKEN)
+    stolen = {**rw_headers, "authorization": f"Bearer {AGENT_TOKEN}"}
     response = client.post(
         "/mcp", headers=stolen, json={"jsonrpc": "2.0", "id": 9, "method": "tools/list", "params": {}}
     )
@@ -244,9 +239,7 @@ def test_a_second_consumer_cannot_reuse_a_session(client: TestClient) -> None:
 
 def test_session_owners_table_tracks_creation() -> None:
     owners = SessionOwners()
-    consumer = ConsumerProfile.model_validate(
-        {"name": "x", "profile": "read-only", "plane_key": "k", "projects": [PROJECT]}
-    )
-    assert owners.claim("s1", consumer)
-    assert owners.claim("s1", consumer)
-    assert owners.owner("s1") is consumer
+    token = _token()
+    assert owners.claim("s1", token)
+    assert owners.claim("s1", token)
+    assert owners.owner("s1") is token

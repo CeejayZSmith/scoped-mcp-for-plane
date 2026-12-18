@@ -1,6 +1,6 @@
 """Read-side service functions.
 
-Each function takes the caller's consumer and returns plain data. They enforce
+Each function takes the caller's token and returns plain data. They enforce
 the project allowlist, and they filter *client-side* where Plane cannot: CE
 silently ignores unknown query parameters and rejects `pql`/`filters`, so a
 server-side filter would be a correctness trap (NOTES.md F5).
@@ -10,50 +10,66 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.config import ConsumerProfile, Settings
-from app.plane.client import MODULE_ISSUES, PlaneClient
+from app.config import Settings, Token
+from app.plane.client import ARCHIVED_WORK_ITEMS, MODULE_ISSUES, PlaneClient
 from app.plane.errors import StateGroupForbidden, StateNotFound
-from app.plane.schemas import LabelRef, Module, Project, StateRef, WorkItem
+from app.plane.schemas import LabelRef, MemberRef, Module, Project, StateRef, WorkItem
 
 
-def _client(settings: Settings, consumer: ConsumerProfile) -> PlaneClient:
-    return PlaneClient(settings, api_key=consumer.plane_key.get_secret_value())
+def _client(settings: Settings, token: Token) -> PlaneClient:
+    return PlaneClient(settings, api_key=settings.upstream_for(token).plane_key.get_secret_value())
 
 
-async def list_projects(settings: Settings, consumer: ConsumerProfile) -> list[Project]:
-    """Projects the consumer may see, intersected with the global allowlist."""
-    allowed = settings.allowed_projects_for(consumer)
-    async with _client(settings, consumer) as plane:
+async def list_projects(settings: Settings, token: Token) -> list[Project]:
+    """Projects the token may see, intersected with the global allowlist."""
+    allowed = settings.allowed_projects_for(token)
+    async with _client(settings, token) as plane:
         rows = await plane.list_projects()
     projects = [Project.model_validate(row) for row in rows]
     # Never reveal a project outside the allowlist, even if Plane would list it.
     return [project for project in projects if project.id in allowed]
 
 
-async def list_modules(settings: Settings, consumer: ConsumerProfile, project_id: str) -> list[Module]:
-    settings.check_project(consumer, project_id)
-    async with _client(settings, consumer) as plane:
+async def list_modules(settings: Settings, token: Token, project_id: str) -> list[Module]:
+    settings.check_project(token, project_id)
+    async with _client(settings, token) as plane:
         rows = await plane.list_modules(project_id)
     return [Module.model_validate(row) for row in rows]
 
 
-async def list_states(settings: Settings, consumer: ConsumerProfile, project_id: str) -> list[StateRef]:
-    settings.check_project(consumer, project_id)
-    async with _client(settings, consumer) as plane:
+async def list_states(settings: Settings, token: Token, project_id: str) -> list[StateRef]:
+    settings.check_project(token, project_id)
+    async with _client(settings, token) as plane:
         rows = await plane.list_states(project_id)
     return [StateRef.model_validate(row) for row in rows]
 
 
-async def list_labels(settings: Settings, consumer: ConsumerProfile, project_id: str) -> list[LabelRef]:
-    settings.check_project(consumer, project_id)
-    async with _client(settings, consumer) as plane:
+async def list_labels(settings: Settings, token: Token, project_id: str) -> list[LabelRef]:
+    settings.check_project(token, project_id)
+    async with _client(settings, token) as plane:
         rows = await plane.list_labels(project_id)
     return [LabelRef.model_validate(row) for row in rows]
 
 
+async def list_members(settings: Settings, token: Token, project_id: str) -> list[MemberRef]:
+    """Project members, which is the set of valid assignees."""
+    settings.check_project(token, project_id)
+    async with _client(settings, token) as plane:
+        rows = await plane.list_members(project_id)
+    return [MemberRef.model_validate(row) for row in rows]
+
+
+async def list_archived(settings: Settings, token: Token, project_id: str) -> list[WorkItem]:
+    """Archived work items. CE archives only completed or cancelled items."""
+    settings.check_project(token, project_id)
+    async with _client(settings, token) as plane:
+        rows = await plane.list_all(ARCHIVED_WORK_ITEMS.format(project_id=project_id))
+    return [WorkItem.model_validate(row) for row in rows]
+
+
 async def list_work_items(
     settings: Settings,
-    consumer: ConsumerProfile,
+    token: Token,
     project_id: str,
     *,
     module_id: str | None = None,
@@ -71,8 +87,8 @@ async def list_work_items(
     Plane offers, because a client-side filter cannot stop early without risking
     a missed match.
     """
-    settings.check_project(consumer, project_id)
-    async with _client(settings, consumer) as plane:
+    settings.check_project(token, project_id)
+    async with _client(settings, token) as plane:
         if module_id is not None:
             path = MODULE_ISSUES.format(project_id=project_id, module_id=module_id)
             rows = await plane.list_all(path)
@@ -90,35 +106,32 @@ async def list_work_items(
     return items
 
 
-async def get_work_item(settings: Settings, consumer: ConsumerProfile, project_id: str, issue_id: str) -> WorkItem:
-    settings.check_project(consumer, project_id)
-    async with _client(settings, consumer) as plane:
+async def get_work_item(settings: Settings, token: Token, project_id: str, issue_id: str) -> WorkItem:
+    settings.check_project(token, project_id)
+    async with _client(settings, token) as plane:
         row = await plane.get_work_item(project_id, issue_id)
     return WorkItem.model_validate(row)
 
 
-async def list_comments(
-    settings: Settings, consumer: ConsumerProfile, project_id: str, issue_id: str
-) -> list[dict[str, Any]]:
-    settings.check_project(consumer, project_id)
-    async with _client(settings, consumer) as plane:
+async def list_comments(settings: Settings, token: Token, project_id: str, issue_id: str) -> list[dict[str, Any]]:
+    settings.check_project(token, project_id)
+    async with _client(settings, token) as plane:
         return await plane.list_comments(project_id, issue_id)
 
 
-async def require_settable_state(
-    settings: Settings, consumer: ConsumerProfile, project_id: str, state_id: str
-) -> StateRef:
+async def require_settable_state(settings: Settings, token: Token, project_id: str, state_id: str) -> StateRef:
     """Look up a state and enforce the forbidden-group gate.
 
     Read, but owned by the security rules: the write path must not be able to
     reach the state gate without going through here.
     """
-    states = await list_states(settings, consumer, project_id)
+    states = await list_states(settings, token, project_id)
+    upstream = settings.upstream_for(token)
     for state in states:
         if state.id == state_id:
-            if state.group in settings.plane_forbidden_state_groups:
+            if state.group in upstream.forbidden_state_groups:
                 raise StateGroupForbidden(
-                    f"state {state.name!r} is in group {state.group!r}, which this server refuses to set"
+                    f"state {state.name!r} is in group {state.group!r}, which this upstream refuses to set"
                 )
             return state
     raise StateNotFound(f"no state {state_id!r} on project {project_id!r}")

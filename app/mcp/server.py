@@ -1,16 +1,16 @@
-"""The MCP server: tool registration and per-consumer filtering.
+"""The MCP server: tool registration and per-token filtering.
 
 Business rules do not live here. Handlers parse arguments, resolve the caller's
-consumer, and call one service function. Every access decision is made by
-`Settings` (allowlists, state gate) or by the tool's own profile flag.
+token, and call one service function. Every access decision is made by
+`Settings` (allowlists, state gate, permissions).
 
 Two guarantees are structural rather than conventional:
 
-1. **No delete tool exists.** It is not registered, not filtered out, and not
-   hidden: there is simply no such function in this package.
-2. **A read-only consumer cannot call a writer**, even if it guesses the name.
-   `GuardedServer.call_tool` refuses any tool the caller cannot see, so hiding
-   a tool from `tools/list` is not the only line of defence.
+1. **A tool a token lacks is not listed.** `tools/list` is built per request
+   from the token's permission set.
+2. **A tool a token lacks cannot be called by name.** `GuardedServer.call_tool`
+   refuses anything outside that same set, so hiding is not the only line of
+   defence.
 """
 
 from __future__ import annotations
@@ -20,12 +20,12 @@ from typing import Any
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from app.auth import current_consumer
-from app.config import ConsumerProfile, Settings
+from app.auth import current_token
+from app.config import Settings, Token
 
 
 class GuardedServer(MCPServer):
-    """An `MCPServer` whose tool surface depends on the authenticated consumer.
+    """An `MCPServer` whose tool surface depends on the authenticated token.
 
     The SDK builds `tools/list` and dispatches `tools/call` through
     `list_tools`/`call_tool`, so overriding those two methods is enough, and is
@@ -39,31 +39,54 @@ class GuardedServer(MCPServer):
 
     async def list_tools(self) -> list[Any]:
         tools = await super().list_tools()
-        consumer = current_consumer()
-        if consumer is None:
+        token = current_token()
+        if token is None:
             # Unauthenticated requests never reach a handler, but be explicit:
-            # no consumer, no tools.
+            # no token, no tools.
             return []
-        if consumer.can_write:
-            return tools
-        return [tool for tool in tools if _is_read_only(tool)]
+        return [tool for tool in tools if may_use(token, tool.name)]
 
     async def call_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> Any:
-        consumer = current_consumer()
+        token = current_token()
         allowed = {tool.name for tool in await self.list_tools()}
-        if consumer is None or name not in allowed:
-            raise ToolError(f"Tool {name!r} is not available to this consumer.")
+        if token is None or name not in allowed:
+            raise ToolError(f"Tool {name!r} is not available to this token.")
         return await super().call_tool(name, arguments, context)
 
 
-def _is_read_only(tool: Any) -> bool:
-    annotations = getattr(tool, "annotations", None)
-    return bool(annotations is not None and annotations.read_only_hint)
+# Every registered tool and the single permission it needs. Kept here, next to
+# the dispatcher, so "what can be called?" has one answer.
+TOOL_PERMISSIONS: dict[str, str] = {
+    "list_projects": "project:list",
+    "list_modules": "module:list",
+    "list_states": "state:list",
+    "list_labels": "label:list",
+    "list_members": "member:list",
+    "list_work_items": "work_item:list",
+    "list_archived_work_items": "archived:list",
+    "get_work_item": "work_item:get",
+    "list_comments": "comment:list",
+    "create_work_item": "work_item:create",
+    "update_work_item": "work_item:update",
+    "create_comment": "comment:create",
+    "archive_work_item": "workitem:archive",
+    "restore_archived_work_item": "workitem:restore",
+    "delete_work_item": "work_item:delete",
+}
 
 
-def current_user() -> ConsumerProfile:
-    """The authenticated consumer, or a tool error if there is none."""
-    consumer = current_consumer()
-    if consumer is None:
-        raise ToolError("No authenticated consumer for this request.")
-    return consumer
+def may_use(token: Token, tool_name: str) -> bool:
+    """Whether `token` holds the permission that gates `tool_name`."""
+    permission = TOOL_PERMISSIONS.get(tool_name)
+    if permission is None:
+        # An unregistered tool is never callable. Fail closed.
+        return False
+    return token.can(permission)
+
+
+def current_user() -> Token:
+    """The authenticated token, or a tool error if there is none."""
+    token = current_token()
+    if token is None:
+        raise ToolError("No authenticated token for this request.")
+    return token

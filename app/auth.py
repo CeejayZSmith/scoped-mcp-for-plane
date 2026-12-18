@@ -2,15 +2,15 @@
 
 Three things live here, and they are deliberately separate:
 
-1. `identify()` resolves a bearer token to a `ConsumerProfile`. Constant-time,
-   fail-closed.
-2. A Starlette middleware that *requires* a token on the MCP endpoint and puts
-   the resolved consumer in a context variable for the duration of the request.
-3. A session→consumer table. The SDK only binds a session to the credential
-   that created it when it owns authentication; because we authenticate in our
-   own middleware, we must do the binding ourselves. Without it any valid token
-   could attach to another consumer's `Mcp-Session-Id` and have tools run as
-   that consumer. See NOTES.md, finding F2.
+1. `Settings.token_for()` resolves a bearer credential to a `Token`. Constant-
+   time, fail-closed.
+2. A Starlette middleware that *requires* a credential on the MCP endpoint and
+   puts the resolved token in a context variable for the duration of the request.
+3. A session→token table. The SDK only binds a session to the credential that
+   created it when it owns authentication; because we authenticate in our own
+   middleware, we must do the binding ourselves. Without it any valid token
+   could attach to another token's `Mcp-Session-Id` and have tools run as that
+   token. See NOTES.md, finding F2.
 
 The identity context variable survives into tool calls: the SDK copies the
 request context into the session task, which a probe verified (NOTES.md, F3).
@@ -26,21 +26,19 @@ from starlette.datastructures import Headers
 from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from app.config import ConsumerProfile, Settings
+from app.config import Settings, Token
 
 logger = logging.getLogger(__name__)
 
 SESSION_HEADER = "mcp-session-id"
 
-# The consumer resolved from the bearer token for the current request.
-_current_consumer: contextvars.ContextVar[ConsumerProfile | None] = contextvars.ContextVar(
-    "plane_mcp_consumer", default=None
-)
+# The token resolved from the bearer credential for the current request.
+_current_token: contextvars.ContextVar[Token | None] = contextvars.ContextVar("plane_mcp_token", default=None)
 
 
-def current_consumer() -> ConsumerProfile | None:
-    """The consumer authenticated for the current request, if any."""
-    return _current_consumer.get()
+def current_token() -> Token | None:
+    """The token authenticated for the current request, if any."""
+    return _current_token.get()
 
 
 def _bearer_token(headers: Headers) -> str | None:
@@ -63,24 +61,24 @@ def _unauthorized(message: str) -> Response:
 
 @dataclass
 class SessionOwners:
-    """Maps `Mcp-Session-Id` to the consumer that opened it.
+    """Maps `Mcp-Session-Id` to the token that opened it.
 
     In-memory and per-process, which matches the SDK's own stateful sessions: a
     session lives in one process and is discarded when it ends. Single worker is
     the documented deployment (NOTES.md, F4).
     """
 
-    owners: dict[str, ConsumerProfile] = field(default_factory=dict)
+    owners: dict[str, Token] = field(default_factory=dict)
 
-    def claim(self, session_id: str, consumer: ConsumerProfile) -> bool:
-        """Register `consumer` as owner, or confirm it already is. False means someone else owns it."""
+    def claim(self, session_id: str, token: Token) -> bool:
+        """Register `token` as owner, or confirm it already is. False means someone else owns it."""
         existing = self.owners.get(session_id)
         if existing is None:
-            self.owners[session_id] = consumer
+            self.owners[session_id] = token
             return True
-        return existing is consumer
+        return existing is token
 
-    def owner(self, session_id: str) -> ConsumerProfile | None:
+    def owner(self, session_id: str) -> Token | None:
         return self.owners.get(session_id)
 
     def release(self, session_id: str) -> None:
@@ -105,23 +103,21 @@ class BearerAuthMiddleware:
             return
 
         headers = Headers(scope=scope)
-        token = _bearer_token(headers)
-        if token is None:
+        bearer = _bearer_token(headers)
+        if bearer is None:
             await _unauthorized("Authentication required")(scope, receive, send)
             return
 
-        consumer = self.settings.consumer_for_token(token)
-        if consumer is None:
+        token = self.settings.token_for(bearer)
+        if token is None:
             logger.warning("rejected unknown bearer token on %s %s", scope["method"], scope["path"])
             await _unauthorized("Authentication required")(scope, receive, send)
             return
 
         session_id = headers.get(SESSION_HEADER)
-        if session_id is not None and not self.sessions.claim(session_id, consumer):
+        if session_id is not None and not self.sessions.claim(session_id, token):
             # Answer exactly as if the session did not exist, as the SDK does.
-            logger.warning(
-                "rejected request for session %s: credential belongs to a different consumer", session_id[:64]
-            )
+            logger.warning("rejected request for session %s: credential belongs to a different token", session_id[:64])
             self.sessions.release(session_id)
             await JSONResponse(
                 {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Session not found"}},
@@ -129,11 +125,11 @@ class BearerAuthMiddleware:
             )(scope, receive, send)
             return
 
-        reset = _current_consumer.set(consumer)
+        reset = _current_token.set(token)
         try:
             await self.app(scope, receive, send)
         finally:
-            _current_consumer.reset(reset)
+            _current_token.reset(reset)
             # DELETE ends an MCP session; forget its owner so the table cannot grow without bound.
             if session_id is not None and scope["method"] == "DELETE":
                 self.sessions.release(session_id)
