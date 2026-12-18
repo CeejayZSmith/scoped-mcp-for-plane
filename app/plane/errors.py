@@ -1,0 +1,54 @@
+"""Plane upstream errors.
+
+`ToolError` is deliberately *not* used here. These errors are raised inside the
+Plane client and translated once, at the tool boundary, into the appropriate
+MCP outcome. Keeping them independent of the SDK lets `app/plane/` be tested
+without MCP.
+"""
+
+from __future__ import annotations
+
+
+class PlaneError(Exception):
+    """Base class for everything the Plane client raises."""
+
+
+class PlaneConfigError(PlaneError):
+    """The request cannot be made with the current configuration."""
+
+
+class ProjectNotAllowed(PlaneConfigError):
+    """The project is outside the caller's allowlist (or does not exist)."""
+
+
+class StateGroupForbidden(PlaneConfigError):
+    """The requested state belongs to a group the server refuses to set."""
+
+
+class StateNotFound(PlaneConfigError):
+    """No state with that id exists on the project."""
+
+
+class WriteNotAllowed(PlaneConfigError):
+    """The caller's consumer profile does not permit writes."""
+
+
+class PlaneUpstreamError(PlaneError):
+    """Plane answered with a non-success status."""
+
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(f"Plane returned {status_code}: {message}")
+        self.status_code = status_code
+        self.message = message
+
+
+class PlaneAuthError(PlaneUpstreamError):
+    """Plane rejected the API key (401/403)."""
+
+
+class PlaneNotFound(PlaneUpstreamError):
+    """Plane reports the resource does not exist (404)."""
+
+
+class PlaneRateLimited(PlaneUpstreamError):
+    """Plane asked us to slow down (429)."""
