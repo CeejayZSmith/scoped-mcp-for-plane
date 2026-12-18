@@ -204,8 +204,9 @@ Resolution order for each secret, first that exists wins:
 
 1. the environment variable (`PLANE_KEY__<REF>`, `MCP_TOKEN__<ref>`);
 2. `<VAR>_FILE`, a path to a file holding it;
-3. `/run/secrets/<name>` (Docker `secrets:`);
-4. `./.secrets/<name>`.
+3. `$PLANE_SECRETS_DIR/<name>` (set by compose to the mounted directory);
+4. `/run/secrets/<name>` (Docker `secrets:`);
+5. `./.secrets/<name>`.
 
 The upstream named `default` also accepts `PLANE_API_KEY`, which is what the
 quick-start script relies on. Setting both a variable and its `_FILE`, or a
@@ -255,10 +256,13 @@ docker compose up -d
 docker compose logs -f
 ```
 
-`config.json` is bind-mounted read-only and the secrets are Docker `secrets:`
-under `/run/secrets`. Changing a grant or a state list is an edit to
-`config.json`; rotating a key or a token is a change under `.secrets/`. Either
-way, `docker compose restart plane-mcp` applies it.
+`config.json` and the `.secrets/` directory are bind-mounted read-only; compose
+points the resolver at the mount with `PLANE_SECRETS_DIR`. Mounting the whole
+directory (rather than one Docker `secrets:` entry per upstream) means
+`config.json` can name any upstreams without also editing compose. Changing a
+grant or a state list is an edit to `config.json`; rotating a key or a token is
+a change under `.secrets/`. Either way, `docker compose up -d` (or
+`--force-recreate` after a permission change) applies it.
 
 The container runs as uid 10001 with a **read-only root filesystem**,
 `cap_drop: ALL`, `no-new-privileges`, a `/tmp` tmpfs and no published ports. It

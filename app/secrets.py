@@ -48,6 +48,21 @@ LOCAL_SECRET_DIR = Path(".secrets")
 TOKENS_FILE = "tokens"
 
 
+def _secret_dirs(environ: Mapping[str, str]) -> tuple[Path, ...]:
+    """`/run/secrets`, then `.secrets`, plus any `PLANE_SECRETS_DIR` override.
+
+    The override is inserted after `/run/secrets` so Docker secrets still win,
+    and before the working-directory default so a mounted directory is found
+    even when the process cwd is elsewhere.
+    """
+    dirs: list[Path] = [DEFAULT_SECRET_DIR]
+    override = environ.get("PLANE_SECRETS_DIR")
+    if override:
+        dirs.append(Path(override))
+    dirs.append(LOCAL_SECRET_DIR)
+    return tuple(dirs)
+
+
 class SecretResolver:
     """Resolves `*_ref` names to secret values from one fixed precedence."""
 
@@ -55,10 +70,10 @@ class SecretResolver:
         self,
         environ: Mapping[str, str] | None = None,
         *,
-        secret_dirs: tuple[Path, ...] = (DEFAULT_SECRET_DIR, LOCAL_SECRET_DIR),
+        secret_dirs: tuple[Path, ...] | None = None,
     ) -> None:
         self._environ = environ if environ is not None else os.environ
-        self._secret_dirs = secret_dirs
+        self._secret_dirs = secret_dirs if secret_dirs is not None else _secret_dirs(self._environ)
 
     # --- file helpers -----------------------------------------------------
 
@@ -98,13 +113,16 @@ class SecretResolver:
         if ref == "default":
             # The quick-start shorthand: one key, one variable.
             sources.append(("PLANE_API_KEY", lambda: self._from_env("PLANE_API_KEY")))
-        sources.append((f"/run/secrets/{ref}", lambda: self._from_dirs(ref)))
+        sources.append((self._dirs_hint(ref), lambda: self._from_dirs(ref)))
         for origin, load in sources:
             value = load()
             if value is not None:
                 return _secret(origin, value)
         looked = ", ".join(origin for origin, _ in sources)
         raise SecretError(f"no secret found for upstream {ref!r} (looked in: {looked})")
+
+    def _dirs_hint(self, name: str) -> str:
+        return " or ".join(str(directory / name) for directory in self._secret_dirs)
 
     # --- MCP bearer tokens ------------------------------------------------
 
@@ -136,10 +154,8 @@ class SecretResolver:
         tokens = self.tokens()
         value = tokens.get(ref)
         if value is None:
-            raise SecretError(
-                f"no secret found for token reference {ref!r} "
-                f"(looked in: MCP_TOKEN__{ref}, /run/secrets/{TOKENS_FILE}, .secrets/{TOKENS_FILE})"
-            )
+            dirs = ", ".join(str(directory / TOKENS_FILE) for directory in self._secret_dirs)
+            raise SecretError(f"no secret found for token reference {ref!r} (looked in: MCP_TOKEN__{ref}, {dirs})")
         return _secret(f"MCP_TOKEN__{ref}", value)
 
     def _tokens_from_file(self) -> dict[str, str]:

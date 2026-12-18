@@ -10,13 +10,16 @@ services:
     environment:
       # Path for the config file; everything else non-secret is inside it.
       PLANE_CONFIG_FILE: /app/config.json
+      # Where the resolver looks for file secrets. A bind-mounted directory
+      # works for any number of upstreams; Docker `secrets:` would need one
+      # entry per ref in this file, which drifts from config.json.
+      PLANE_SECRETS_DIR: /app/.secrets
     # Policy and secrets are mounted, never baked into the image, and never
-    # passed as environment variables that `docker inspect` would show.
+    # passed as environment variables that `docker inspect` would show. The
+    # directory is read-only; the app only reads from it.
     volumes:
       - ./config.json:/app/config.json:ro
-    secrets:
-      - agent
-      - tokens
+      - ./.secrets:/app/.secrets:ro
     # Hardening follows the reverse-proxy precedent (PLAN.md sections 7 and 9).
     # read_only is safe here: the image writes nothing at runtime, dependencies
     # live in /opt/venv, and PYTHONDONTWRITEBYTECODE=1 stops __pycache__ writes.
@@ -45,15 +48,6 @@ services:
       timeout: 3s
       start_period: 10s
       retries: 3
-
-secrets:
-  # One file per Plane key, named by config.json's `plane_key_ref`. Add a
-  # second upstream here (e.g. `reviewer`) alongside its JSON entry.
-  agent:
-    file: ./.secrets/agent
-  # The shared `ref=value` bearer-token file written by the setup scripts.
-  tokens:
-    file: ./.secrets/tokens
 
 networks:
   example-client-network:
