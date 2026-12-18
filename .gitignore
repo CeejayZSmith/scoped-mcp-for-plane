@@ -10,3 +10,7 @@ build/
 .env
 .coverage
 htmlcov/
+
+# Local secrets — never commit
+.bearer-token
+.env.bak-*
